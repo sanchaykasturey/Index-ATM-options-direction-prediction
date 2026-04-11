@@ -109,6 +109,10 @@ cover/
 *.tdb17
 *.
 
+# Plans
+
+plans/
+
 # Translations
 *.mo
 *.pot
