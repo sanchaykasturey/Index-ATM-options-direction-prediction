@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import csv
 import getpass
+import os
 import random
 import re
 import sys
@@ -15,6 +16,15 @@ from typing import Callable, Iterable
 API_KEY_FIELD = "API_KEY"
 API_SECRET_FIELD = "API_SECRET"
 API_SESSION_FIELD = "API_SESSION"
+ENV_API_KEY = "BREEZE_API_KEY"
+ENV_API_SECRET = "BREEZE_API_SECRET"
+ENV_API_SESSION = "BREEZE_SESSION_TOKEN"
+
+CANONICAL_DATASET_ROOT = Path("data") / "raw" / "atm-options-data"
+CANONICAL_NIFTY_EXPIRY_FILE = Path("data") / "raw" / "nifty-2-year-historical-expiries.md"
+CANONICAL_NIFTY_EXPIRY_MARKDOWN = (
+    Path("data") / "raw" / "nifty_weekly_expiry_dates_2024-03-22_to_2026-03-21.md"
+)
 
 WINDOW_START = dtime(9, 30)
 WINDOW_END = dtime(14, 30)
@@ -61,7 +71,7 @@ INDEX_CONFIGS = {
         option_exchange="NFO",
         option_product_type="options",
         strike_diff=50,
-        default_expiry_file="nifty-2-year-historical-expiries.md",
+        default_expiry_file=str(CANONICAL_NIFTY_EXPIRY_FILE),
     ),
     "SENSEX": IndexConfig(
         name="SENSEX",
@@ -193,6 +203,10 @@ def calculate_atm_strike(price: float, strike_diff: int = DEFAULT_STRIKE_DIFF) -
     return int((price / strike_diff) + 0.5) * strike_diff
 
 
+def _read_env_value(name: str) -> str:
+    return os.getenv(name, "").strip()
+
+
 def load_api_credentials(path: Path) -> ApiCredentials:
     values: dict[str, str] = {}
     for raw_line in path.read_text(encoding="utf-8").splitlines():
@@ -216,6 +230,36 @@ def load_api_credentials(path: Path) -> ApiCredentials:
     return ApiCredentials(api_key=api_key, api_secret=api_secret)
 
 
+def resolve_api_credentials(
+    *,
+    api_key: str | None = None,
+    api_secret: str | None = None,
+    credentials_file: Path | None = None,
+) -> ApiCredentials:
+    explicit_key = str(api_key or "").strip()
+    explicit_secret = str(api_secret or "").strip()
+    if explicit_key or explicit_secret:
+        if not explicit_key or not explicit_secret:
+            raise ValueError("Both --api-key and --api-secret are required when either is provided.")
+        return ApiCredentials(api_key=explicit_key, api_secret=explicit_secret)
+
+    env_key = _read_env_value(ENV_API_KEY)
+    env_secret = _read_env_value(ENV_API_SECRET)
+    if env_key or env_secret:
+        if not env_key or not env_secret:
+            raise ValueError(
+                f"Both {ENV_API_KEY} and {ENV_API_SECRET} must be set when using environment credentials."
+            )
+        return ApiCredentials(api_key=env_key, api_secret=env_secret)
+
+    if credentials_file is None:
+        raise ValueError(
+            "API credentials are required. Provide --api-key and --api-secret, set "
+            f"{ENV_API_KEY}/{ENV_API_SECRET}, or use --credentials-file."
+        )
+    return load_api_credentials(credentials_file)
+
+
 def resolve_expiry_file_path(expiry_file: Path | None, index_name: str) -> Path:
     if expiry_file is not None:
         return expiry_file
@@ -224,13 +268,14 @@ def resolve_expiry_file_path(expiry_file: Path | None, index_name: str) -> Path:
 
 
 def load_expiry_calendar(path: Path, *, index_name: str | None = None) -> list[date]:
+    text = path.read_text(encoding="utf-8").strip()
     expiries: list[date] = []
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle)
-        fieldnames = reader.fieldnames or []
-        date_column = next((name for name in ("Date", "ExpiryDate") if name in fieldnames), None)
-        if date_column is None:
-            raise ValueError(f"{path} must contain either a 'Date' or 'ExpiryDate' header column.")
+
+    lines = [line for line in text.splitlines() if line.strip()]
+    reader = csv.DictReader(lines)
+    fieldnames = reader.fieldnames or []
+    date_column = next((name for name in ("Date", "ExpiryDate") if name in fieldnames), None)
+    if date_column is not None:
         index_column = next((name for name in ("Index", "Symbol", "Underlying") if name in fieldnames), None)
         expected_aliases = get_index_aliases(index_name) if index_name else None
         for row in reader:
@@ -239,9 +284,13 @@ def load_expiry_calendar(path: Path, *, index_name: str | None = None) -> list[d
                 if row_index not in expected_aliases:
                     continue
             value = (row.get(date_column) or "").strip()
-            if not value:
-                continue
-            expiries.append(datetime.strptime(value, "%Y-%m-%d").date())
+            if value:
+                expiries.append(datetime.strptime(value, "%Y-%m-%d").date())
+
+    if not expiries:
+        markdown_matches = re.findall(r"\|\s*\d+\s*\|\s*(\d{4}-\d{2}-\d{2})\s*\|", text)
+        expiries.extend(datetime.strptime(value, "%Y-%m-%d").date() for value in markdown_matches)
+
     expiries = sorted(set(expiries))
     if not expiries:
         if index_name:
@@ -355,6 +404,9 @@ def read_session_token(explicit_token: str | None) -> str:
     token = explicit_token.strip() if explicit_token else ""
     if token:
         return token
+    env_token = _read_env_value(ENV_API_SESSION)
+    if env_token:
+        return env_token
     token = getpass.getpass("Enter Breeze session token: ").strip()
     if not token:
         raise ValueError("A Breeze session token is required for every run.")
@@ -459,14 +511,42 @@ def fetch_option_day_rows(
     return list(response.get("Success", []))
 
 
-def ensure_day_folder(output_root: Path, trade_date: date, *, index_name: str) -> Path:
-    folder = output_root / index_name / trade_date.isoformat()
+def resolve_output_dataset_root(output_root: Path, *, index_name: str, output_layout: str) -> Path:
+    if output_layout == "flat":
+        return output_root
+    return output_root / index_name
+
+
+def ensure_day_folder(output_root: Path, trade_date: date, *, index_name: str, output_layout: str) -> Path:
+    folder = resolve_output_dataset_root(output_root, index_name=index_name, output_layout=output_layout) / trade_date.isoformat()
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
 
 def format_ohlc(value: object) -> str:
     return f"{float(value):.2f}"
+
+
+def write_index_csv(filepath: Path, rows: Iterable[dict]) -> int:
+    written = 0
+    with filepath.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["DateTime", "Open", "High", "Low", "Close"])
+        for row in rows:
+            dt = parse_breeze_datetime(row.get("datetime"))
+            if dt is None:
+                continue
+            writer.writerow(
+                [
+                    floor_to_minute(dt).strftime("%Y-%m-%d %H:%M"),
+                    format_ohlc(row["open"]),
+                    format_ohlc(row["high"]),
+                    format_ohlc(row["low"]),
+                    format_ohlc(row["close"]),
+                ]
+            )
+            written += 1
+    return written
 
 
 def write_option_csv(filepath: Path, rows: Iterable[dict], strike_map: dict[datetime, int]) -> int:
@@ -554,10 +634,13 @@ def run_pipeline(
     *,
     from_input: str,
     to_input: str,
-    credentials_file: Path,
+    credentials_file: Path | None,
     expiry_file: Path | None,
     output_root: Path,
     index_name: str = DEFAULT_INDEX_NAME,
+    output_layout: str = "flat",
+    api_key: str | None = None,
+    api_secret: str | None = None,
     session_token: str | None = None,
     client=None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -570,7 +653,11 @@ def run_pipeline(
     expiry_path = resolve_expiry_file_path(expiry_file, config.name)
     expiries = load_expiry_calendar(expiry_path, index_name=config.name)
     if client is None:
-        credentials = load_api_credentials(credentials_file)
+        credentials = resolve_api_credentials(
+            api_key=api_key,
+            api_secret=api_secret,
+            credentials_file=credentials_file,
+        )
         runtime_session = read_session_token(session_token)
         client = make_breeze_client(
             api_key=credentials.api_key,
@@ -638,7 +725,7 @@ def run_pipeline(
         final_call_rows = select_atm_option_rows(all_call_rows, strike_map)
         final_put_rows = select_atm_option_rows(all_put_rows, strike_map)
 
-        folder = ensure_day_folder(output_root, trade_day, index_name=config.name)
+        folder = ensure_day_folder(output_root, trade_day, index_name=config.name, output_layout=output_layout)
         call_count = write_option_csv(folder / "ATM_CALL.csv", final_call_rows, strike_map)
         put_count = write_option_csv(folder / "ATM_PUT.csv", final_put_rows, strike_map)
 
@@ -662,7 +749,8 @@ def run_pipeline(
             )
         )
 
-    write_run_summary(output_root / config.name / "_run_summary.csv", summaries)
+    summary_root = resolve_output_dataset_root(output_root, index_name=config.name, output_layout=output_layout)
+    write_run_summary(summary_root / "_run_summary.csv", summaries)
     return summaries
 
 
@@ -678,6 +766,16 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="Underlying index to fetch.",
     )
     parser.add_argument(
+        "--api-key",
+        default=None,
+        help=f"Runtime Breeze API key. Takes precedence over {ENV_API_KEY} and --credentials-file.",
+    )
+    parser.add_argument(
+        "--api-secret",
+        default=None,
+        help=f"Runtime Breeze API secret. Takes precedence over {ENV_API_SECRET} and --credentials-file.",
+    )
+    parser.add_argument(
         "--credentials-file",
         default="api-credentials.md",
         help="Path to the API credentials markdown file.",
@@ -689,13 +787,19 @@ def build_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output-root",
-        default="ATM Data",
+        default=str(CANONICAL_DATASET_ROOT),
         help="Base output directory for per-day CSV folders and the run summary.",
+    )
+    parser.add_argument(
+        "--output-layout",
+        choices=("flat", "nested"),
+        default="flat",
+        help="Use 'flat' for YYYY-MM-DD folders directly under --output-root, or 'nested' for --output-root/<INDEX>/YYYY-MM-DD.",
     )
     parser.add_argument(
         "--session-token",
         default=None,
-        help="Runtime Breeze session token. If omitted, you will be prompted securely.",
+        help=f"Runtime Breeze session token. Takes precedence over {ENV_API_SESSION}; otherwise you will be prompted securely.",
     )
     return parser
 
@@ -707,16 +811,20 @@ def main(argv: list[str] | None = None) -> int:
     summaries = run_pipeline(
         from_input=args.from_input,
         to_input=args.to_input,
-        credentials_file=Path(args.credentials_file),
+        credentials_file=Path(args.credentials_file) if args.credentials_file else None,
         expiry_file=Path(args.expiry_file) if args.expiry_file else None,
         output_root=Path(args.output_root),
         index_name=config.name,
+        output_layout=args.output_layout,
+        api_key=args.api_key,
+        api_secret=args.api_secret,
         session_token=args.session_token,
     )
     processed = sum(1 for item in summaries if item.status != "skipped-no-index")
     print(
         f"[DONE] Processed {processed} trading day(s). "
-        f"Summary written to {Path(args.output_root) / config.name / '_run_summary.csv'}"
+        f"Summary written to "
+        f"{resolve_output_dataset_root(Path(args.output_root), index_name=config.name, output_layout=args.output_layout) / '_run_summary.csv'}"
     )
     return 0
 
