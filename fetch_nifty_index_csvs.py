@@ -13,6 +13,7 @@ from nifty_atm_pipeline import (
     clean_index_rows,
     fetch_index_day_rows,
     get_index_config,
+    iter_trade_date_dirs,
     make_breeze_client,
     read_session_token,
     resolve_api_credentials,
@@ -21,10 +22,7 @@ from nifty_atm_pipeline import (
 
 
 def iter_trade_date_folders(root: Path) -> list[Path]:
-    folders = sorted(path for path in root.iterdir() if path.is_dir())
-    if not folders:
-        raise ValueError(f"No date folders found under {root}")
-    return folders
+    return iter_trade_date_dirs(root)
 
 def run(
     *,

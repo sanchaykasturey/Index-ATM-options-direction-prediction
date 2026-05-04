@@ -25,10 +25,12 @@ CANONICAL_NIFTY_EXPIRY_FILE = Path("data") / "raw" / "nifty-2-year-historical-ex
 CANONICAL_NIFTY_EXPIRY_MARKDOWN = (
     Path("data") / "raw" / "nifty_weekly_expiry_dates_2024-03-22_to_2026-03-21.md"
 )
+CANONICAL_INDICATOR_DATASET_ROOT = Path("data") / "processed" / "atm-options-indicators-raw-v1"
 
 WINDOW_START = dtime(9, 30)
 WINDOW_END = dtime(14, 30)
 EXPECTED_MINUTES_PER_DAY = 301
+TRADE_DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 CSV_HEADER = ["DateTime", "Open", "High", "Low", "Close", "Strike"]
 SUMMARY_HEADER = [
     "Date",
@@ -197,6 +199,17 @@ def expected_minutes_for_day(trade_date: date) -> list[datetime]:
         minutes.append(current)
         current += timedelta(minutes=1)
     return minutes
+
+
+def is_trade_date_dir(path: Path) -> bool:
+    return path.is_dir() and TRADE_DATE_DIR_RE.fullmatch(path.name) is not None
+
+
+def iter_trade_date_dirs(root: Path) -> list[Path]:
+    folders = sorted(path for path in root.iterdir() if is_trade_date_dir(path))
+    if not folders:
+        raise ValueError(f"No YYYY-MM-DD trading-date folders found under {root}")
+    return folders
 
 
 def calculate_atm_strike(price: float, strike_diff: int = DEFAULT_STRIKE_DIFF) -> int:

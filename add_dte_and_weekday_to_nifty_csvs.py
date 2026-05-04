@@ -7,7 +7,12 @@ import csv
 from datetime import date
 from pathlib import Path
 
-from nifty_atm_pipeline import CANONICAL_DATASET_ROOT, CANONICAL_NIFTY_EXPIRY_FILE, load_expiry_calendar
+from nifty_atm_pipeline import (
+    CANONICAL_DATASET_ROOT,
+    CANONICAL_NIFTY_EXPIRY_FILE,
+    iter_trade_date_dirs,
+    load_expiry_calendar,
+)
 
 BASE_DIR = CANONICAL_DATASET_ROOT
 EXPIRY_FILE = CANONICAL_NIFTY_EXPIRY_FILE
@@ -115,7 +120,7 @@ def update_day_folder(date_dir: Path, expiries: list[date]) -> dict[str, int]:
 
 def run(*, dataset_root: Path, expiry_file: Path) -> None:
     expiries = load_expiry_calendar(expiry_file, index_name="NIFTY")
-    date_dirs = sorted(path for path in dataset_root.iterdir() if path.is_dir())
+    date_dirs = iter_trade_date_dirs(dataset_root)
 
     files_updated = 0
     row_total = 0
