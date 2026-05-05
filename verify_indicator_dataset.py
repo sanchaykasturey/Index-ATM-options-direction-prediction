@@ -2,15 +2,13 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 
-from indicator_dataset import (
+from rolling_atm_indicator_rebuild import (
+    CANONICAL_BUFFER_DATASET_ROOT,
     CANONICAL_DATASET_ROOT,
     CANONICAL_INDICATOR_DATASET_ROOT,
-    load_expiries,
-    raw_trade_date_dirs,
-    verify_indicator_day,
+    verify_corrected_dataset,
 )
 
 
@@ -29,6 +27,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Processed indicator dataset root.",
     )
     parser.add_argument(
+        "--sidecar-root",
+        default=str(CANONICAL_BUFFER_DATASET_ROOT),
+        help="Sidecar root containing cached fixed-contract and buffered NIFTY bars.",
+    )
+    parser.add_argument(
         "--json-out",
         default=None,
         help="Optional JSON path for the verification report.",
@@ -42,34 +45,16 @@ def main(argv: list[str] | None = None) -> int:
 
     raw_root = Path(args.raw_root)
     processed_root = Path(args.processed_root)
-    expiries = load_expiries()
-
-    day_dirs = raw_trade_date_dirs(raw_root)
-    issues_by_day: dict[str, list[str]] = {}
-    for day_dir in day_dirs:
-        issues = verify_indicator_day(day_dir, processed_root / day_dir.name, expiries)
-        if issues:
-            issues_by_day[day_dir.name] = issues
-
-    report = {
-        "generated_at_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-        "raw_root": str(raw_root),
-        "processed_root": str(processed_root),
-        "summary": {
-            "folders": len(day_dirs),
-            "healthy": len(day_dirs) - len(issues_by_day),
-            "problem_days": len(issues_by_day),
-        },
-        "issues_by_day": issues_by_day,
-    }
-
-    if args.json_out:
-        json_path = Path(args.json_out)
-        json_path.parent.mkdir(parents=True, exist_ok=True)
-        json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    sidecar_root = Path(args.sidecar_root)
+    report = verify_corrected_dataset(
+        raw_root=raw_root,
+        processed_root=processed_root,
+        sidecar_root=sidecar_root,
+        json_out=Path(args.json_out) if args.json_out else None,
+    )
 
     print(json.dumps(report["summary"], indent=2))
-    return 1 if issues_by_day else 0
+    return 1 if report["issues_by_day"] else 0
 
 
 if __name__ == "__main__":

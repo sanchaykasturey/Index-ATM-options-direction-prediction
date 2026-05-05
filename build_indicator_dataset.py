@@ -3,19 +3,17 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from indicator_dataset import (
+from rolling_atm_indicator_rebuild import (
+    CANONICAL_BUFFER_DATASET_ROOT,
     CANONICAL_DATASET_ROOT,
     CANONICAL_INDICATOR_DATASET_ROOT,
-    build_indicator_day,
-    raw_trade_date_dirs,
-    write_build_summary,
-    write_indicator_day,
+    rebuild_corrected_indicator_dataset,
 )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Build the raw-indicator NIFTY ATM dataset without altering the canonical raw input."
+        description="Build the corrected rolling ATM indicator dataset with fixed-contract buffers."
     )
     parser.add_argument(
         "--input-root",
@@ -25,7 +23,32 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-root",
         default=str(CANONICAL_INDICATOR_DATASET_ROOT),
-        help="Processed output root for the indicator-ready dataset.",
+        help="Processed output root for the corrected indicator dataset.",
+    )
+    parser.add_argument(
+        "--sidecar-root",
+        default=str(CANONICAL_BUFFER_DATASET_ROOT),
+        help="Sidecar root for cached fixed-contract and buffered NIFTY bars.",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=None,
+        help="Runtime Breeze API key. Takes precedence over environment variables and --credentials-file.",
+    )
+    parser.add_argument(
+        "--api-secret",
+        default=None,
+        help="Runtime Breeze API secret. Takes precedence over environment variables and --credentials-file.",
+    )
+    parser.add_argument(
+        "--credentials-file",
+        default="api-credentials.md",
+        help="Path to API credentials markdown file.",
+    )
+    parser.add_argument(
+        "--session-token",
+        default=None,
+        help="Runtime Breeze session token. If omitted, you will be prompted securely.",
     )
     return parser
 
@@ -36,29 +59,20 @@ def main(argv: list[str] | None = None) -> int:
 
     input_root = Path(args.input_root)
     output_root = Path(args.output_root)
-
-    if input_root.resolve() == output_root.resolve():
-        raise ValueError("The indicator output root must be different from the canonical raw input root.")
-
-    day_dirs = raw_trade_date_dirs(input_root)
-    summaries = []
-    print(f"Building indicator dataset from {input_root} into {output_root}")
-    print("EMA and Bollinger source: TP_HLC3 = (High + Low + Close) / 3")
-
-    for index, day_dir in enumerate(day_dirs, start=1):
-        enriched_frames, summary = build_indicator_day(day_dir)
-        write_indicator_day(output_root / day_dir.name, enriched_frames)
-        summaries.append(summary)
-        print(
-            f"[{index}/{len(day_dirs)}] {day_dir.name}: "
-            f"retained {summary.retained_rows} rows, dropped {summary.dropped_rows}, "
-            f"{summary.first_retained} -> {summary.last_retained}"
-        )
-
-    write_build_summary(output_root, summaries)
+    sidecar_root = Path(args.sidecar_root)
+    report = rebuild_corrected_indicator_dataset(
+        input_root=input_root,
+        output_root=output_root,
+        sidecar_root=sidecar_root,
+        credentials_file=Path(args.credentials_file) if args.credentials_file else None,
+        api_key=args.api_key,
+        api_secret=args.api_secret,
+        session_token=args.session_token,
+    )
+    summary = report["summary"]
     print(
-        f"[DONE] Built {len(summaries)} trading-day folders. "
-        f"Summary written to {output_root / '_indicator_build_summary.csv'}"
+        f"[DONE] Built corrected indicator dataset with {summary['healthy']} healthy trading-day folders "
+        f"at {output_root}"
     )
     return 0
 

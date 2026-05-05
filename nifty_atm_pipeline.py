@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import getpass
 import os
@@ -212,6 +213,14 @@ def iter_trade_date_dirs(root: Path) -> list[Path]:
     return folders
 
 
+def resolve_previous_trade_date(trade_date: date, trade_dates: Iterable[date]) -> date:
+    ordered = sorted(set(trade_dates))
+    index = bisect.bisect_left(ordered, trade_date)
+    if index <= 0:
+        raise ValueError(f"No previous trade date exists before {trade_date.isoformat()}.")
+    return ordered[index - 1]
+
+
 def calculate_atm_strike(price: float, strike_diff: int = DEFAULT_STRIKE_DIFF) -> int:
     return int((price / strike_diff) + 0.5) * strike_diff
 
@@ -352,6 +361,24 @@ def filter_rows_to_trade_window(rows: Iterable[dict], trade_date: date) -> list[
     return filtered
 
 
+def filter_rows_to_datetime_window(
+    rows: Iterable[dict],
+    start_dt: datetime,
+    end_dt: datetime,
+) -> list[dict]:
+    if start_dt > end_dt:
+        raise ValueError("start_dt must be before or equal to end_dt.")
+    filtered: list[dict] = []
+    for row in rows:
+        dt = parse_breeze_datetime(row.get("datetime"))
+        if dt is None:
+            continue
+        minute_key = floor_to_minute(dt)
+        if start_dt <= minute_key <= end_dt:
+            filtered.append(row)
+    return filtered
+
+
 def filter_option_contract_rows(rows: Iterable[dict], expected_right: str, expected_strike: int) -> list[dict]:
     filtered: list[dict] = []
     expected_right = expected_right.lower()
@@ -380,6 +407,25 @@ def clean_option_rows(
     # the correct candle for the same minute.
     contract_rows = filter_option_contract_rows(rows, expected_right, expected_strike)
     return filter_rows_to_trade_window(sort_and_deduplicate_rows(contract_rows), trade_date)
+
+
+def clean_index_window_rows(
+    rows: Iterable[dict],
+    start_dt: datetime,
+    end_dt: datetime,
+) -> list[dict]:
+    return filter_rows_to_datetime_window(sort_and_deduplicate_rows(rows), start_dt, end_dt)
+
+
+def clean_option_window_rows(
+    rows: Iterable[dict],
+    start_dt: datetime,
+    end_dt: datetime,
+    expected_right: str,
+    expected_strike: int,
+) -> list[dict]:
+    contract_rows = filter_option_contract_rows(rows, expected_right, expected_strike)
+    return filter_rows_to_datetime_window(sort_and_deduplicate_rows(contract_rows), start_dt, end_dt)
 
 
 def build_atm_minute_map(index_rows: Iterable[dict], *, strike_diff: int = DEFAULT_STRIKE_DIFF) -> dict[datetime, int]:
@@ -476,6 +522,17 @@ def fetch_index_day_rows(
 ) -> list[dict]:
     from_dt = datetime.combine(trade_date, dtime(9, 15), tzinfo=IST)
     to_dt = datetime.combine(trade_date, dtime(15, 30), tzinfo=IST)
+    return fetch_index_rows_for_window(client, from_dt, to_dt, config=config, sleep_fn=sleep_fn)
+
+
+def fetch_index_rows_for_window(
+    client,
+    from_dt: datetime,
+    to_dt: datetime,
+    *,
+    config: IndexConfig,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> list[dict]:
     response = call_breeze_with_retry(
         lambda: client.get_historical_data_v2(
             interval="1minute",
@@ -502,8 +559,32 @@ def fetch_option_day_rows(
 ) -> list[dict]:
     from_dt = datetime.combine(trade_date, dtime(9, 15), tzinfo=IST)
     to_dt = datetime.combine(trade_date, dtime(15, 30), tzinfo=IST)
+    return fetch_option_rows_for_window(
+        client,
+        from_dt,
+        to_dt,
+        expiry,
+        right,
+        strike,
+        config=config,
+        sleep_fn=sleep_fn,
+    )
+
+
+def fetch_option_rows_for_window(
+    client,
+    from_dt: datetime,
+    to_dt: datetime,
+    expiry: str,
+    right: str,
+    strike: int,
+    *,
+    config: IndexConfig,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> list[dict]:
     request_context = (
-        f"trade_date={trade_date.isoformat()} expiry={expiry} right={right} strike={strike}"
+        f"from_dt={format_breeze_v2_datetime(from_dt)} to_dt={format_breeze_v2_datetime(to_dt)} "
+        f"expiry={expiry} right={right} strike={strike}"
     )
     response = call_breeze_with_retry(
         lambda: client.get_historical_data_v2(
