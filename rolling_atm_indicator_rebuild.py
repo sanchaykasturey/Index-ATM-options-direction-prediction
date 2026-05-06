@@ -253,14 +253,36 @@ def validate_buffer_frame(
     *,
     path: Path,
     strike: int | None = None,
+    required_minutes: list[str] | None = None,
+    exact_minutes: bool = False,
+    minimum_bars_before_first_required: int | None = None,
 ) -> None:
     actual_minutes = frame["DateTime"].astype(str).tolist()
-    expected_minutes = expected_buffer_minutes(context)
-    if actual_minutes != expected_minutes:
-        raise ValueError(
-            f"{path} does not match expected buffer minutes for {context.trade_date.isoformat()} "
-            f"({len(actual_minutes)} rows, expected {len(expected_minutes)})."
-        )
+    if actual_minutes != sorted(actual_minutes):
+        raise ValueError(f"{path} is not sorted by DateTime.")
+    if len(actual_minutes) != len(set(actual_minutes)):
+        raise ValueError(f"{path} contains duplicate DateTime rows.")
+    if required_minutes is not None:
+        if exact_minutes:
+            if actual_minutes != required_minutes:
+                raise ValueError(
+                    f"{path} does not match expected buffer minutes for {context.trade_date.isoformat()} "
+                    f"({len(actual_minutes)} rows, expected {len(required_minutes)})."
+                )
+        else:
+            actual_minute_set = set(actual_minutes)
+            missing_minutes = [minute for minute in required_minutes if minute not in actual_minute_set]
+            if missing_minutes:
+                sample = ", ".join(missing_minutes[:5])
+                raise ValueError(f"{path} is missing required minutes: {sample}")
+            if minimum_bars_before_first_required is not None and required_minutes:
+                positions = {minute: index for index, minute in enumerate(actual_minutes)}
+                first_required_index = min(positions[minute] for minute in required_minutes)
+                if first_required_index + 1 < minimum_bars_before_first_required:
+                    raise ValueError(
+                        f"{path} has only {first_required_index + 1} bars up to the first required minute; "
+                        f"need at least {minimum_bars_before_first_required}."
+                    )
     if strike is not None:
         strikes = pd.to_numeric(frame["Strike"], errors="raise").astype("int64")
         if not strikes.eq(strike).all():
@@ -274,6 +296,9 @@ def load_valid_sidecar_frame(
     context: TradeDayContext,
     fetch_missing: bool,
     strike: int | None = None,
+    required_minutes: list[str] | None = None,
+    exact_minutes: bool = False,
+    minimum_bars_before_first_required: int | None = None,
 ) -> pd.DataFrame | None:
     if not path.exists():
         if fetch_missing:
@@ -281,7 +306,15 @@ def load_valid_sidecar_frame(
         raise FileNotFoundError(f"Missing buffered sidecar file: {path}")
     try:
         frame = load_sidecar_frame(path, expected_columns=expected_columns)
-        validate_buffer_frame(frame, context, path=path, strike=strike)
+        validate_buffer_frame(
+            frame,
+            context,
+            path=path,
+            strike=strike,
+            required_minutes=required_minutes,
+            exact_minutes=exact_minutes,
+            minimum_bars_before_first_required=minimum_bars_before_first_required,
+        )
         return frame
     except Exception as exc:
         if fetch_missing:
@@ -313,6 +346,13 @@ def breeze_rows_to_frame(rows: list[dict], *, strike: int | None = None) -> pd.D
     return frame.sort_values(sort_columns).drop_duplicates(sort_columns, keep="last").reset_index(drop=True)
 
 
+def required_option_minutes(context: TradeDayContext, *, side: str, strike: int) -> list[str]:
+    filename = CALL_FILE if side == "call" else PUT_FILE
+    option_frame = context.raw_frames[filename]
+    strikes = pd.to_numeric(option_frame["Strike"], errors="raise").astype("int64")
+    return option_frame.loc[strikes.eq(strike), "DateTime"].astype(str).tolist()
+
+
 def fetch_index_buffer_frame(
     client,
     context: TradeDayContext,
@@ -328,6 +368,8 @@ def fetch_index_buffer_frame(
         expected_columns=RAW_INDEX_COLUMNS,
         context=context,
         fetch_missing=fetch_missing,
+        required_minutes=expected_buffer_minutes(context),
+        exact_minutes=True,
     )
     if cached_frame is not None:
         return cached_frame
@@ -355,7 +397,7 @@ def fetch_index_buffer_frame(
         ignore_index=True,
     )
     frame = frame.sort_values("DateTime").drop_duplicates(["DateTime"], keep="last").reset_index(drop=True)
-    validate_buffer_frame(frame, context, path=cache_path)
+    validate_buffer_frame(frame, context, path=cache_path, required_minutes=expected_buffer_minutes(context), exact_minutes=True)
     write_sidecar_frame(cache_path, frame)
     return frame
 
@@ -389,12 +431,15 @@ def fetch_option_buffer_frame(
         expiry=context.expiry,
         strike=strike,
     )
+    required_minutes = required_option_minutes(context, side=side, strike=strike)
     cached_frame = load_valid_sidecar_frame(
         cache_path,
         expected_columns=["DateTime", "Open", "High", "Low", "Close", "Strike"],
         context=context,
         fetch_missing=fetch_missing,
         strike=strike,
+        required_minutes=required_minutes,
+        minimum_bars_before_first_required=20,
     )
     if cached_frame is not None:
         return cached_frame
@@ -444,7 +489,14 @@ def fetch_option_buffer_frame(
         ignore_index=True,
     )
     frame = frame.sort_values(["DateTime", "Strike"]).drop_duplicates(["DateTime", "Strike"], keep="last").reset_index(drop=True)
-    validate_buffer_frame(frame, context, path=cache_path, strike=strike)
+    validate_buffer_frame(
+        frame,
+        context,
+        path=cache_path,
+        strike=strike,
+        required_minutes=required_minutes,
+        minimum_bars_before_first_required=20,
+    )
     write_sidecar_frame(cache_path, frame)
     return frame
 
@@ -529,6 +581,33 @@ def write_switch_manifest(sidecar_root: Path, context: TradeDayContext) -> None:
 def load_switch_manifest(sidecar_root: Path, trade_date: date) -> dict[str, object]:
     manifest_path = day_sidecar_root(sidecar_root, trade_date) / SWITCH_MANIFEST_FILENAME
     return read_json_file(manifest_path)
+
+
+def summarize_processed_day(day_dir: Path) -> DayIndicatorSummary:
+    frames = load_processed_day_frames(day_dir)
+    validate_day_alignment(frames, day_dir=day_dir, expected_rows=EXPECTED_MINUTES_PER_DAY)
+    validate_no_indicator_nas(frames, trade_date=date.fromisoformat(day_dir.name))
+    index_frame = frames[INDEX_FILE].reset_index(drop=True)
+    return DayIndicatorSummary(
+        trade_date=day_dir.name,
+        input_rows=EXPECTED_MINUTES_PER_DAY,
+        retained_rows=EXPECTED_MINUTES_PER_DAY,
+        dropped_rows=0,
+        first_retained=str(index_frame.iloc[0]["DateTime"]),
+        last_retained=str(index_frame.iloc[-1]["DateTime"]),
+    )
+
+
+def load_existing_stage_summaries(stage_root: Path) -> dict[str, DayIndicatorSummary]:
+    summaries: dict[str, DayIndicatorSummary] = {}
+    if not stage_root.exists():
+        return summaries
+    for day_dir in iter_trade_date_dirs(stage_root):
+        try:
+            summaries[day_dir.name] = summarize_processed_day(day_dir)
+        except Exception:
+            shutil.rmtree(day_dir, ignore_errors=True)
+    return summaries
 
 
 def build_corrected_indicator_day(
@@ -791,15 +870,23 @@ def rebuild_corrected_indicator_dataset(
     )
 
     stage_root = output_root.with_name(f"{output_root.name}.staging")
-    if stage_root.exists():
-        shutil.rmtree(stage_root)
+    existing_summaries = load_existing_stage_summaries(stage_root)
     stage_root.mkdir(parents=True, exist_ok=True)
 
     day_dirs = iter_trade_date_dirs(input_root)
-    summaries: list[DayIndicatorSummary] = []
-    print(f"Building corrected rolling ATM indicator dataset from {input_root} into {stage_root}")
+    summaries_by_day: dict[str, DayIndicatorSummary] = dict(existing_summaries)
+    if existing_summaries:
+        print(
+            f"Resuming corrected rolling ATM indicator dataset build from {input_root} into {stage_root} "
+            f"with {len(existing_summaries)} completed day folders already present"
+        )
+    else:
+        print(f"Building corrected rolling ATM indicator dataset from {input_root} into {stage_root}")
 
     for index, day_dir in enumerate(day_dirs, start=1):
+        if day_dir.name in summaries_by_day:
+            print(f"[{index}/{len(day_dirs)}] {day_dir.name}: reusing existing staged day")
+            continue
         frames, summary = build_corrected_indicator_day(
             day_dir,
             sidecar_root=sidecar_root,
@@ -812,13 +899,14 @@ def rebuild_corrected_indicator_dataset(
             write_manifest=True,
         )
         write_indicator_day(stage_root / day_dir.name, frames)
-        summaries.append(summary)
+        summaries_by_day[day_dir.name] = summary
         print(
             f"[{index}/{len(day_dirs)}] {day_dir.name}: "
             f"rebuilt {summary.retained_rows} rows with buffered indicators"
         )
 
-    write_build_summary(stage_root, summaries)
+    ordered_summaries = [summaries_by_day[day_dir.name] for day_dir in day_dirs]
+    write_build_summary(stage_root, ordered_summaries)
     report = verify_corrected_dataset(raw_root=input_root, processed_root=stage_root, sidecar_root=sidecar_root)
     summary = report["summary"]
     print(json.dumps(summary, indent=2))

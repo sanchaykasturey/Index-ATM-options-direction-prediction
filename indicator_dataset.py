@@ -123,8 +123,9 @@ def compute_indicator_frame(frame: pd.DataFrame) -> pd.DataFrame:
     tp_for_cci = typical_price(result)
     cci_mid = tp_for_cci.rolling(window=9, min_periods=9).mean()
     cci_mad = _rolling_mean_abs_deviation(tp_for_cci, window=9)
-    cci_values = (tp_for_cci - cci_mid) / (0.015 * cci_mad)
     zero_mad_mask = cci_mad.notna() & cci_mad.eq(0)
+    cci_denominator = (0.015 * cci_mad).mask(zero_mad_mask)
+    cci_values = (tp_for_cci - cci_mid) / cci_denominator
     cci_values = cci_values.mask(zero_mad_mask, 0.0)
     result["CCI_9"] = cci_values
 

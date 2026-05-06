@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from indicator_dataset import INDICATOR_COLUMNS
+from indicator_dataset import INDICATOR_COLUMNS, compute_indicator_frame
 from rolling_atm_indicator_rebuild import (
     BUFFER_INDEX_FILENAME,
     REMOVED_NON_TRADING_DAYS_FILENAME,
@@ -175,6 +175,19 @@ class RollingAtmIndicatorRebuildTests(unittest.TestCase):
         self.assertEqual(processed.loc[20, "Strike"], strike_b)
         self.assertFalse(processed.loc[0, INDICATOR_COLUMNS].isna().any())
         self.assertFalse(processed.loc[20, INDICATOR_COLUMNS].isna().any())
+
+    def test_cci_handles_flat_price_windows_without_zero_division(self) -> None:
+        frame = pd.DataFrame(
+            {
+                "DateTime": [f"2024-03-26 09:{15 + idx:02d}" for idx in range(20)],
+                "Open": [100.0] * 20,
+                "High": [100.0] * 20,
+                "Low": [100.0] * 20,
+                "Close": [100.0] * 20,
+            }
+        )
+        enriched = compute_indicator_frame(frame)
+        self.assertEqual(float(enriched.loc[19, "CCI_9"]), 0.0)
 
     def test_cached_index_sidecar_must_match_expected_buffer_minutes(self) -> None:
         trade_date = date(2024, 3, 26)
