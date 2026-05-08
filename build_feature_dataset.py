@@ -1,0 +1,47 @@
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+from feature_dataset import (
+    CANONICAL_FEATURE_DATASET_ROOT,
+    CANONICAL_INDICATOR_DATASET_ROOT,
+    build_feature_dataset,
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Build the engineered state-feature dataset from the corrected indicator dataset."
+    )
+    parser.add_argument(
+        "--input-root",
+        default=str(CANONICAL_INDICATOR_DATASET_ROOT),
+        help="Corrected indicator dataset root containing YYYY-MM-DD folders.",
+    )
+    parser.add_argument(
+        "--output-root",
+        default=str(CANONICAL_FEATURE_DATASET_ROOT),
+        help="Processed output root for the feature dataset.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    input_root = Path(args.input_root)
+    output_root = Path(args.output_root)
+    result = build_feature_dataset(input_root=input_root, output_root=output_root)
+    summary = result["summary"]
+    print(
+        f"[DONE] Built feature dataset with {summary['days']} days, "
+        f"{summary['total_rows']} rows, {summary['total_columns']} columns "
+        f"at {output_root}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
