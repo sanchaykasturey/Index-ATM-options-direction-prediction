@@ -221,6 +221,7 @@ class RollingAtmIndicatorRebuildTests(unittest.TestCase):
                 fetch_index_buffer_frame(
                     client=None,
                     context=context,
+                    raw_root=Path.cwd(),
                     sidecar_root=sidecar_root,
                     config=None,
                     sleep_fn=lambda *_: None,

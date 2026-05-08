@@ -48,6 +48,7 @@ from nifty_atm_pipeline import (
     read_session_token,
     resolve_api_credentials,
     resolve_expiry_for_trade_date,
+    resolve_previous_trade_date,
 )
 
 CANONICAL_BUFFER_DATASET_ROOT = Path("data") / "raw" / "atm-options-contract-bars-v1"
@@ -56,6 +57,7 @@ REMOVED_NON_TRADING_DAYS_FILENAME = "removed_non_trading_days.json"
 REMOVED_UNRESOLVED_DAYS_FILENAME = "removed_unresolved_trading_days.json"
 PREVIOUS_SESSION_START = dtime(15, 25)
 PREVIOUS_SESSION_END = dtime(15, 29)
+OPTION_PREVIOUS_SESSION_START = dtime(9, 15)
 CURRENT_SESSION_BUFFER_START = dtime(9, 15)
 BUFFER_INDEX_FILENAME = "NIFTY_buffer.csv"
 SWITCH_MANIFEST_FILENAME = "switch_manifest.json"
@@ -201,9 +203,16 @@ def build_trade_day_context(
     expiries: list[date],
     holiday_dates: set[date],
     removed_dates: set[date],
+    trade_dates: list[date] | None = None,
 ) -> TradeDayContext:
     trade_date = date.fromisoformat(day_dir.name)
-    previous_trade_date = resolve_previous_valid_trade_date(trade_date, holiday_dates, removed_dates)
+    if trade_dates is not None:
+        try:
+            previous_trade_date = resolve_previous_trade_date(trade_date, trade_dates)
+        except ValueError:
+            previous_trade_date = resolve_previous_valid_trade_date(trade_date, holiday_dates, removed_dates)
+    else:
+        previous_trade_date = resolve_previous_valid_trade_date(trade_date, holiday_dates, removed_dates)
     expiry = resolve_expiry_for_trade_date(trade_date, expiries)
     raw_frames = load_raw_day_frames(day_dir)
     call_switches, call_strikes = detect_atm_switches(raw_frames[CALL_FILE], side="call", expiry=expiry)
@@ -289,6 +298,12 @@ def validate_buffer_frame(
             raise ValueError(f"{path} contains rows for a strike other than {strike}.")
 
 
+def current_day_minutes(trade_date: date, start_time: dtime, end_time: dtime) -> list[str]:
+    start = datetime.combine(trade_date, start_time)
+    end = datetime.combine(trade_date, end_time)
+    return minute_strings(start, end)
+
+
 def load_valid_sidecar_frame(
     path: Path,
     *,
@@ -353,10 +368,21 @@ def required_option_minutes(context: TradeDayContext, *, side: str, strike: int)
     return option_frame.loc[strikes.eq(strike), "DateTime"].astype(str).tolist()
 
 
+def fallback_previous_index_frame(raw_root: Path, previous_trade_date: date) -> pd.DataFrame:
+    previous_day_dir = raw_root / previous_trade_date.isoformat()
+    frame = read_day_csv(previous_day_dir / INDEX_FILE, expected_columns=RAW_INDEX_COLUMNS)
+    if len(frame.index) < 20:
+        raise ValueError(
+            f"{previous_day_dir / INDEX_FILE} has only {len(frame.index)} rows; need at least 20 for index fallback."
+        )
+    return frame.tail(20).reset_index(drop=True)
+
+
 def fetch_index_buffer_frame(
     client,
     context: TradeDayContext,
     *,
+    raw_root: Path,
     sidecar_root: Path,
     config,
     sleep_fn: Callable[[float], None],
@@ -368,8 +394,8 @@ def fetch_index_buffer_frame(
         expected_columns=RAW_INDEX_COLUMNS,
         context=context,
         fetch_missing=fetch_missing,
-        required_minutes=expected_buffer_minutes(context),
-        exact_minutes=True,
+        required_minutes=canonical_output_minutes(context.trade_date),
+        minimum_bars_before_first_required=20,
     )
     if cached_frame is not None:
         return cached_frame
@@ -389,15 +415,24 @@ def fetch_index_buffer_frame(
         current_start,
         current_end,
     )
+    previous_frame = breeze_rows_to_frame(previous_rows)
+    if previous_frame.empty:
+        previous_frame = normalize_datetime_column(fallback_previous_index_frame(raw_root, context.previous_trade_date))
     frame = pd.concat(
         [
-            breeze_rows_to_frame(previous_rows),
+            previous_frame,
             breeze_rows_to_frame(current_rows),
         ],
         ignore_index=True,
     )
     frame = frame.sort_values("DateTime").drop_duplicates(["DateTime"], keep="last").reset_index(drop=True)
-    validate_buffer_frame(frame, context, path=cache_path, required_minutes=expected_buffer_minutes(context), exact_minutes=True)
+    validate_buffer_frame(
+        frame,
+        context,
+        path=cache_path,
+        required_minutes=canonical_output_minutes(context.trade_date),
+        minimum_bars_before_first_required=20,
+    )
     write_sidecar_frame(cache_path, frame)
     return frame
 
@@ -444,7 +479,7 @@ def fetch_option_buffer_frame(
     if cached_frame is not None:
         return cached_frame
 
-    previous_start = datetime.combine(context.previous_trade_date, PREVIOUS_SESSION_START)
+    previous_start = datetime.combine(context.previous_trade_date, OPTION_PREVIOUS_SESSION_START)
     previous_end = datetime.combine(context.previous_trade_date, PREVIOUS_SESSION_END)
     current_start = datetime.combine(context.trade_date, CURRENT_SESSION_BUFFER_START)
     current_end = datetime.combine(context.trade_date, WINDOW_END)
@@ -558,7 +593,8 @@ def manifest_payload(context: TradeDayContext) -> dict[str, object]:
         "previous_trade_date": context.previous_trade_date.isoformat(),
         "expiry": context.expiry,
         "buffer_policy": {
-            "previous_session_start": PREVIOUS_SESSION_START.strftime("%H:%M"),
+            "index_previous_session_start": PREVIOUS_SESSION_START.strftime("%H:%M"),
+            "option_previous_session_start": OPTION_PREVIOUS_SESSION_START.strftime("%H:%M"),
             "previous_session_end": PREVIOUS_SESSION_END.strftime("%H:%M"),
             "current_session_start": CURRENT_SESSION_BUFFER_START.strftime("%H:%M"),
             "current_session_end": WINDOW_END.strftime("%H:%M"),
@@ -617,12 +653,13 @@ def build_corrected_indicator_day(
     expiries: list[date],
     holiday_dates: set[date],
     removed_dates: set[date],
+    trade_dates: list[date],
     client=None,
     sleep_fn: Callable[[float], None],
     fetch_missing: bool,
     write_manifest: bool,
 ) -> tuple[dict[str, pd.DataFrame], DayIndicatorSummary]:
-    context = build_trade_day_context(day_dir, expiries, holiday_dates, removed_dates)
+    context = build_trade_day_context(day_dir, expiries, holiday_dates, removed_dates, trade_dates=trade_dates)
     if write_manifest:
         write_switch_manifest(sidecar_root, context)
 
@@ -633,6 +670,7 @@ def build_corrected_indicator_day(
     buffered_index = fetch_index_buffer_frame(
         client,
         context,
+        raw_root=day_dir.parent,
         sidecar_root=sidecar_root,
         config=config,
         sleep_fn=sleep_fn,
@@ -720,9 +758,10 @@ def verify_corrected_indicator_day(
     expiries: list[date],
     holiday_dates: set[date],
     removed_dates: set[date],
+    trade_dates: list[date],
 ) -> list[str]:
     issues: list[str] = []
-    context = build_trade_day_context(raw_day_dir, expiries, holiday_dates, removed_dates)
+    context = build_trade_day_context(raw_day_dir, expiries, holiday_dates, removed_dates, trade_dates=trade_dates)
     issues.extend(verify_manifest(sidecar_root, context))
 
     try:
@@ -732,6 +771,7 @@ def verify_corrected_indicator_day(
             expiries=expiries,
             holiday_dates=holiday_dates,
             removed_dates=removed_dates,
+            trade_dates=trade_dates,
             client=None,
             sleep_fn=lambda *_: None,
             fetch_missing=False,
@@ -795,6 +835,7 @@ def verify_corrected_dataset(
     holiday_dates = load_holiday_dates(raw_root)
     removed_dates = load_removed_trade_dates(raw_root)
     day_dirs = iter_trade_date_dirs(raw_root)
+    trade_dates = [date.fromisoformat(day_dir.name) for day_dir in day_dirs]
     issues_by_day: dict[str, list[str]] = {}
     for day_dir in day_dirs:
         issues = verify_corrected_indicator_day(
@@ -804,6 +845,7 @@ def verify_corrected_dataset(
             expiries=expiries,
             holiday_dates=holiday_dates,
             removed_dates=removed_dates,
+            trade_dates=trade_dates,
         )
         if issues:
             issues_by_day[day_dir.name] = issues
@@ -874,6 +916,7 @@ def rebuild_corrected_indicator_dataset(
     stage_root.mkdir(parents=True, exist_ok=True)
 
     day_dirs = iter_trade_date_dirs(input_root)
+    trade_dates = [date.fromisoformat(day_dir.name) for day_dir in day_dirs]
     summaries_by_day: dict[str, DayIndicatorSummary] = dict(existing_summaries)
     if existing_summaries:
         print(
@@ -893,6 +936,7 @@ def rebuild_corrected_indicator_dataset(
             expiries=expiries,
             holiday_dates=holiday_dates,
             removed_dates=removed_dates,
+            trade_dates=trade_dates,
             client=client,
             sleep_fn=sleep_fn,
             fetch_missing=True,
