@@ -290,9 +290,20 @@ def _grouped_sign_share(
     df: pd.DataFrame, x_col: str, y_col: str, window: int = 20
 ) -> pd.Series:
     result = pd.Series(0.0, index=df.index)
-    for trade_date, group in df.groupby("trade_date"):
+    for _trade_date, group in df.groupby("trade_date"):
         same_sign = (np.sign(group[x_col]) == np.sign(group[y_col])).astype(float)
         share = same_sign.rolling(window=window, min_periods=1).mean()
+        result.loc[group.index] = share.fillna(0.0)
+    return result
+
+
+def _grouped_opposite_sign_share(
+    df: pd.DataFrame, x_col: str, y_col: str, window: int = 20
+) -> pd.Series:
+    result = pd.Series(0.0, index=df.index)
+    for _trade_date, group in df.groupby("trade_date"):
+        opposite_sign = (np.sign(group[x_col]) == -np.sign(group[y_col])).astype(float)
+        share = opposite_sign.rolling(window=window, min_periods=1).mean()
         result.loc[group.index] = share.fillna(0.0)
     return result
 
@@ -403,15 +414,12 @@ def compute_market_texture_features(df: pd.DataFrame) -> pd.DataFrame:
     df["idx_call_same_sign_share_20"] = _grouped_sign_share(
         df, "idx_logret_1", "call_logret_1"
     )
-    df["idx_put_opposite_sign_share_20"] = _grouped_sign_share(
+    df["idx_put_opposite_sign_share_20"] = _grouped_opposite_sign_share(
         df, "idx_logret_1", "put_logret_1"
     )
-    # opposite means idx == -put
-    df["idx_put_opposite_sign_share_20"] = 1.0 - df["idx_put_opposite_sign_share_20"]
-    df["call_put_opposite_sign_share_20"] = _grouped_sign_share(
+    df["call_put_opposite_sign_share_20"] = _grouped_opposite_sign_share(
         df, "call_logret_1", "put_logret_1"
     )
-    df["call_put_opposite_sign_share_20"] = 1.0 - df["call_put_opposite_sign_share_20"]
 
     # Relational instability
     for rel_col in RELATION_COLS_FOR_INSTABILITY:
@@ -477,10 +485,10 @@ def compute_labels(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
 
     train_mask = df["split"] == "train"
     tau_call = float(
-        np.percentile(df.loc[train_mask, "call_next_ret"].abs().dropna(), 100.0 / 3.0)
+        np.percentile(df.loc[train_mask, "call_next_ret"].abs().dropna(), 33.0)
     )
     tau_put = float(
-        np.percentile(df.loc[train_mask, "put_next_ret"].abs().dropna(), 100.0 / 3.0)
+        np.percentile(df.loc[train_mask, "put_next_ret"].abs().dropna(), 33.0)
     )
 
     df["call_label"] = _apply_trinary_labels(df["call_next_ret"], tau_call)
@@ -489,7 +497,7 @@ def compute_labels(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     thresholds = {
         "tau_call": tau_call,
         "tau_put": tau_put,
-        "percentile": 100.0 / 3.0,
+        "percentile": 33.0,
         "train_rows": int(train_mask.sum()),
     }
     return df, thresholds
@@ -508,23 +516,6 @@ def _apply_trinary_labels(next_ret: pd.Series, tau: float) -> pd.Series:
 # ---------------------------------------------------------------------------
 
 
-def compute_zscore_features(df: pd.DataFrame) -> pd.DataFrame:
-    engineered_numeric_cols = _collect_engineered_numeric_cols(df)
-    for col in engineered_numeric_cols:
-        df[f"z_{col}"] = compute_causal_zscore(df[col])
-    return df
-
-
-def _collect_engineered_numeric_cols(df: pd.DataFrame) -> list[str]:
-    local = [f"{s}_{n}" for s in INSTRUMENTS for n in LOCAL_STATE_FEATURE_NAMES]
-    cross = [f"{p}_{n}" for a, b, p in CROSS_PAIRS for n in CROSS_RELATION_NAMES]
-    texture = [c for c in df.columns if any(c.startswith(f"{s}_") and "_rv_" in c or c.startswith(f"{s}_") and "_absret_" in c or c.startswith(f"{s}_") and "_vol_" in c or c.startswith(f"{s}_") and "_log_rv_" in c or c.startswith(f"{s}_") and "_highvol_" in c or c.startswith(f"{s}_") and "_top3_" in c or c.startswith(f"{s}_") and "_roughness_" in c or c.startswith(f"{s}_") and "_corr_" in c or c.startswith(f"{s}_") and "_sign_" in c for s in INSTRUMENTS)]
-    # The above texture detection is fragile; use explicit lists instead.
-    # Let's build the explicit list programmatically.
-    return []
-
-
-# Re-implement with explicit lists to avoid column-name collision
 def _get_all_engineered_numeric_cols() -> list[str]:
     local = [f"{s}_{n}" for s in INSTRUMENTS for n in LOCAL_STATE_FEATURE_NAMES]
     cross = [f"{p}_{n}" for a, b, p in CROSS_PAIRS for n in CROSS_RELATION_NAMES]
@@ -642,7 +633,8 @@ def _get_audit_columns(df: pd.DataFrame) -> list[str]:
 
 
 def _get_default_model_feature_columns() -> list[str]:
-    zscore = _get_zscore_feature_names()
+    excluded_default_zscores = {"z_weekday_numeric"}
+    zscore = [col for col in _get_zscore_feature_names() if col not in excluded_default_zscores]
     binary = ["is_expiry_day", "is_near_expiry", "weekday_1", "weekday_2", "weekday_3", "weekday_4", "weekday_5"]
     return zscore + binary
 
@@ -687,9 +679,7 @@ def write_per_day_features(df: pd.DataFrame, output_root: Path) -> None:
     for trade_date, group in df.groupby("trade_date"):
         day_dir = output_root / trade_date
         day_dir.mkdir(parents=True, exist_ok=True)
-        group.drop(columns=["trade_date"]).to_csv(
-            day_dir / FEATURES_FILENAME, index=False, float_format="%.10f"
-        )
+        group.to_csv(day_dir / FEATURES_FILENAME, index=False, float_format="%.10f")
 
 
 def write_manifest(output_root: Path, manifest: dict) -> None:
@@ -765,6 +755,11 @@ def build_feature_dataset(
     write_label_thresholds(output_root, thresholds)
     write_build_summary(output_root, df)
 
+    print("[build] verifying written feature dataset...")
+    verification_report = verify_feature_dataset(output_root)
+    if verification_report["issues"]:
+        raise RuntimeError(f"Feature dataset verification failed: {verification_report['summary']}")
+
     summary = {
         "days": int(df["trade_date"].nunique()),
         "total_rows": len(df),
@@ -780,11 +775,17 @@ def build_feature_dataset(
         "default_model_feature_columns": len(manifest["default_model_feature_columns"]),
         "tau_call": thresholds["tau_call"],
         "tau_put": thresholds["tau_put"],
+        "verification_issues": verification_report["summary"]["issues_count"],
     }
 
     print(f"[build] done: {summary['days']} days, {summary['total_rows']} rows, "
           f"{summary['total_columns']} columns")
-    return {"summary": summary, "manifest": manifest, "thresholds": thresholds}
+    return {
+        "summary": summary,
+        "manifest": manifest,
+        "thresholds": thresholds,
+        "verification_report": verification_report,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -817,8 +818,9 @@ def verify_feature_dataset(output_root: Path) -> dict:
         issues.append("Missing label thresholds")
 
     total_rows = 0
-    all_nan_texture_first: list[bool] = []
-    label_missing_counts: list[int] = []
+    frames: list[pd.DataFrame] = []
+    required_identity_columns = {"DateTime", "trade_date", "minute_index", "split"}
+    allowed_missing_by_column = {"call_next_ret", "put_next_ret", "call_label", "put_label"}
 
     for day_dir in day_dirs:
         path = day_dir / FEATURES_FILENAME
@@ -829,19 +831,44 @@ def verify_feature_dataset(output_root: Path) -> dict:
         df = pd.read_csv(path, dtype={"DateTime": "string"})
         rows = len(df)
         total_rows += rows
+        if "trade_date" not in df.columns:
+            issues.append(f"{day_dir.name}: missing required identity column trade_date")
+            df["trade_date"] = day_dir.name
+        frames.append(df)
+
+        missing_identity = sorted(required_identity_columns - set(df.columns))
+        if missing_identity:
+            issues.append(f"{day_dir.name}: missing required identity columns {missing_identity}")
+
         if rows != EXPECTED_MINUTES_PER_DAY:
             issues.append(f"{day_dir.name}: expected {EXPECTED_MINUTES_PER_DAY} rows, found {rows}")
             continue
 
+        if not df["trade_date"].astype(str).eq(day_dir.name).all():
+            issues.append(f"{day_dir.name}: trade_date values do not match folder name")
+        if df["minute_index"].tolist() != list(range(EXPECTED_MINUTES_PER_DAY)):
+            issues.append(f"{day_dir.name}: minute_index is not 0..300")
+
         # Only final row may have missing next_ret / label
-        for s in ("call", "put"):
-            na_mask = df[f"{s}_next_ret"].isna()
-            na_count = na_mask.sum()
-            label_missing_counts.append(na_count)
+        for col in ("call_next_ret", "put_next_ret", "call_label", "put_label"):
+            if col not in df.columns:
+                issues.append(f"{day_dir.name}: missing {col}")
+                continue
+            na_mask = df[col].isna()
+            na_count = int(na_mask.sum())
             if na_count != 1:
-                issues.append(f"{day_dir.name}: {s}_next_ret has {na_count} NaN values (expected 1)")
+                issues.append(f"{day_dir.name}: {col} has {na_count} NaN values (expected 1)")
             if not na_mask.iloc[-1]:
-                issues.append(f"{day_dir.name}: {s}_next_ret NaN is not on final row")
+                issues.append(f"{day_dir.name}: {col} NaN is not on final row")
+
+        split_values = set(df["split"].astype(str).unique()) if "split" in df.columns else set()
+        if len(split_values) != 1:
+            issues.append(f"{day_dir.name}: expected exactly one split value, found {sorted(split_values)}")
+        else:
+            actual_split = next(iter(split_values))
+            expected_split = _split_for_date(date.fromisoformat(day_dir.name))
+            if actual_split != expected_split:
+                issues.append(f"{day_dir.name}: split={actual_split}, expected {expected_split}")
 
         # First row return-derived texture should be zero
         for s in INSTRUMENTS:
@@ -861,10 +888,37 @@ def verify_feature_dataset(output_root: Path) -> dict:
                 else:
                     issues.append(f"{day_dir.name}: missing default model column {col}")
 
+            for group_name, columns in manifest["feature_groups"].items():
+                if group_name in {"labels", "audit_columns"}:
+                    continue
+                missing_group_cols = [col for col in columns if col not in df.columns]
+                if missing_group_cols:
+                    issues.append(
+                        f"{day_dir.name}: missing columns from {group_name}: {missing_group_cols[:5]}"
+                    )
+                for col in columns:
+                    if col not in df.columns:
+                        continue
+                    values = pd.to_numeric(df[col], errors="coerce")
+                    if not np.isfinite(values).all():
+                        issues.append(f"{day_dir.name}: {col} has non-finite values")
+
         # Weekday one-hot sums to 1
         weekday_sum = df[[f"weekday_{wd}" for wd in range(1, 6)]].sum(axis=1)
         if not (weekday_sum == 1).all():
             issues.append(f"{day_dir.name}: weekday one-hot rows do not sum to 1")
+
+        if "call_DTE" in df.columns and "put_DTE" in df.columns:
+            call_dte = pd.to_numeric(df["call_DTE"], errors="coerce")
+            put_dte = pd.to_numeric(df["put_DTE"], errors="coerce")
+            dte_numeric = pd.to_numeric(df["dte_numeric"], errors="coerce")
+            if not call_dte.equals(put_dte):
+                issues.append(f"{day_dir.name}: call_DTE and put_DTE mismatch")
+            if not dte_numeric.equals(call_dte.astype(dte_numeric.dtype)):
+                issues.append(f"{day_dir.name}: dte_numeric does not match source DTE")
+            expected_inverse = 1.0 / (dte_numeric + 1.0)
+            if not np.allclose(df["dte_inverse"], expected_inverse):
+                issues.append(f"{day_dir.name}: dte_inverse mismatch")
 
         # Sign-agreement shares in [0,1]
         for col in ("idx_call_same_sign_share_20", "idx_put_opposite_sign_share_20", "call_put_opposite_sign_share_20"):
@@ -885,9 +939,28 @@ def verify_feature_dataset(output_root: Path) -> dict:
                         issues.append(f"cross_exactness_fail: {cross_col} on {day_dirs[0].name}")
 
     # Tau verification
-    if thresholds:
+    if thresholds and frames:
         if thresholds.get("train_rows", 0) <= 0:
             issues.append("thresholds: train_rows missing or non-positive")
+        combined = pd.concat(frames, ignore_index=True)
+        train_mask = combined["split"] == "train"
+        expected_train_rows = int(train_mask.sum())
+        if thresholds.get("train_rows") != expected_train_rows:
+            issues.append(
+                f"thresholds: train_rows={thresholds.get('train_rows')}, expected {expected_train_rows}"
+            )
+        expected_tau_call = float(np.percentile(combined.loc[train_mask, "call_next_ret"].abs().dropna(), 33.0))
+        expected_tau_put = float(np.percentile(combined.loc[train_mask, "put_next_ret"].abs().dropna(), 33.0))
+        if not math.isclose(float(thresholds.get("tau_call", np.nan)), expected_tau_call, rel_tol=0.0, abs_tol=1e-9):
+            issues.append(
+                f"thresholds: tau_call={thresholds.get('tau_call')}, expected {expected_tau_call}"
+            )
+        if not math.isclose(float(thresholds.get("tau_put", np.nan)), expected_tau_put, rel_tol=0.0, abs_tol=1e-9):
+            issues.append(
+                f"thresholds: tau_put={thresholds.get('tau_put')}, expected {expected_tau_put}"
+            )
+        if float(thresholds.get("percentile", np.nan)) != 33.0:
+            issues.append(f"thresholds: percentile={thresholds.get('percentile')}, expected 33.0")
 
     # Manifest consistency
     if manifest:

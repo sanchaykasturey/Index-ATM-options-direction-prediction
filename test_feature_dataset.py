@@ -13,9 +13,11 @@ import pandas as pd
 from feature_dataset import (
     EPS,
     CANONICAL_FEATURE_DATASET_ROOT,
+    FEATURES_FILENAME,
     _apply_trinary_labels,
     _get_all_engineered_numeric_cols,
     _get_default_model_feature_columns,
+    _grouped_opposite_sign_share,
     assign_splits,
     build_feature_dataset,
     build_feature_manifest,
@@ -184,6 +186,18 @@ class FeatureDatasetTests(unittest.TestCase):
             self.assertTrue((df[col] >= 0.0).all())
             self.assertTrue((df[col] <= 1.0).all())
 
+    def test_opposite_sign_share_uses_literal_opposite_sign(self) -> None:
+        df = pd.DataFrame(
+            {
+                "trade_date": ["2024-03-26"] * 4,
+                "a": [0.0, 1.0, 0.0, -1.0],
+                "b": [0.0, -1.0, 1.0, -1.0],
+            }
+        )
+        result = _grouped_opposite_sign_share(df, "a", "b", window=4)
+        expected = pd.Series([1.0, 1.0, 2.0 / 3.0, 0.5])
+        pd.testing.assert_series_equal(result.reset_index(drop=True), expected, check_names=False)
+
     def test_relational_instability_resets_at_day_boundary(self) -> None:
         df = make_synthetic_frame(days=2, rows_per_day=50)
         df = compute_local_state_features(df)
@@ -263,8 +277,9 @@ class FeatureDatasetTests(unittest.TestCase):
         df["split"] = ["train"] * 20 + ["validation"] * 20 + ["test"] * 20
         df, thresholds = compute_labels(df)
         train_abs_call = df.loc[df["split"] == "train", "call_next_ret"].abs().dropna()
-        expected_tau = float(np.percentile(train_abs_call, 100.0 / 3.0))
+        expected_tau = float(np.percentile(train_abs_call, 33.0))
         self.assertAlmostEqual(thresholds["tau_call"], expected_tau, places=10)
+        self.assertEqual(thresholds["percentile"], 33.0)
         self.assertEqual(thresholds["train_rows"], 20)
 
     def test_trinary_labels_correct(self) -> None:
@@ -303,6 +318,12 @@ class FeatureDatasetTests(unittest.TestCase):
                 all_grouped.add(c)
         for c in manifest["default_model_feature_columns"]:
             self.assertIn(c, all_grouped, f"{c} not in any feature group")
+
+    def test_default_model_columns_exclude_weekday_numeric_zscore(self) -> None:
+        default = _get_default_model_feature_columns()
+        self.assertNotIn("z_weekday_numeric", default)
+        for col in ("weekday_1", "weekday_2", "weekday_3", "weekday_4", "weekday_5"):
+            self.assertIn(col, default)
 
     def test_roughness_zero_when_fewer_than_five_rows(self) -> None:
         df = make_synthetic_frame(days=1, rows_per_day=20)
@@ -352,6 +373,11 @@ class FeatureDatasetIntegrationTests(unittest.TestCase):
             self.assertEqual(report["summary"]["total_rows"], 488 * 301)
             self.assertEqual(report["summary"]["issues_count"], 0)
             self.assertEqual(report["issues"], [])
+
+            first_day = output_root / "2024-03-26" / FEATURES_FILENAME
+            first_frame = pd.read_csv(first_day, nrows=1)
+            self.assertIn("trade_date", first_frame.columns)
+            self.assertEqual(first_frame.loc[0, "trade_date"], "2024-03-26")
         finally:
             shutil.rmtree(output_root, ignore_errors=True)
 
