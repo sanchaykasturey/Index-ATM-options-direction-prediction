@@ -1,0 +1,2221 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import pickle
+import subprocess
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from feature_dataset import (
+    CANONICAL_FEATURE_DATASET_ROOT,
+    FEATURE_MANIFEST_FILENAME,
+    FEATURES_FILENAME,
+    LABEL_THRESHOLDS_FILENAME,
+    VERIFICATION_REPORT_FILENAME,
+    verify_feature_dataset,
+)
+
+CANONICAL_LC_V1_OUTPUT_ROOT = Path("data") / "processed" / "atm-options-lorentzian-v1"
+
+FREEZE_REPORT_FILENAME = "freeze_report.json"
+RUN_CONFIG_FILENAME = "run_config.json"
+VALIDATION_GRID_FILENAME = "validation_grid.csv"
+SELECTED_MODELS_FILENAME = "selected_models.json"
+METRICS_FILENAME = "metrics.csv"
+CONFUSION_MATRIX_FILENAME = "confusion_matrices.csv"
+PREDICTIONS_FILENAME = "predictions.csv"
+RETURN_DIAGNOSTICS_FILENAME = "return_diagnostics.csv"
+SEGMENT_DIAGNOSTICS_FILENAME = "segment_diagnostics.csv"
+RUN_SUMMARY_FILENAME = "run_summary.md"
+TRAINING_VERIFICATION_FILENAME = "training_verification_report.json"
+METRICS_TRAIN_FILENAME = "metrics_train.csv"
+METRICS_VALIDATION_FILENAME = "metrics_validation.csv"
+METRICS_TEST_FILENAME = "metrics_test.csv"
+PREDICTIONS_TRAIN_FILENAME = "predictions_train.csv"
+PREDICTIONS_VALIDATION_FILENAME = "predictions_validation.csv"
+PREDICTIONS_TEST_PRIMARY_FILENAME = "predictions_test_primary.csv"
+PREDICTIONS_TEST_TRAIN_ONLY_FILENAME = "predictions_test_train_only.csv"
+CONFUSION_MATRICES_DIRNAME = "confusion_matrices"
+
+MODEL_CALL_FILENAME = "model_call.joblib"
+MODEL_PUT_FILENAME = "model_put.joblib"
+
+TARGET_CONFIG = {
+    "call": {
+        "label_column": "call_label",
+        "next_ret_column": "call_next_ret",
+        "threshold_key": "tau_call",
+    },
+    "put": {
+        "label_column": "put_label",
+        "next_ret_column": "put_next_ret",
+        "threshold_key": "tau_put",
+    },
+}
+CLASS_LABELS = (-1, 0, 1)
+RAW_SOURCE_SUFFIXES = {
+    "Open",
+    "High",
+    "Low",
+    "Close",
+    "TP_HLC3",
+    "Strike",
+    "DTE",
+    "weekday",
+    "EMA_9",
+    "EMA_20",
+    "BB_9_MID",
+    "BB_9_UPPER",
+    "BB_9_LOWER",
+    "BB_20_MID",
+    "BB_20_UPPER",
+    "BB_20_LOWER",
+    "RSI_9",
+    "CCI_9",
+}
+REQUIRED_PREDICTION_COLUMNS = {
+    "stage",
+    "target",
+    "model",
+    "feature_set",
+    "evaluation_mode",
+    "DateTime",
+    "trade_date",
+    "minute_index",
+    "split",
+    "y_true",
+    "y_pred",
+    "score",
+    "next_ret",
+}
+REQUIRED_METRIC_COLUMNS = {
+    "stage",
+    "target",
+    "model",
+    "feature_set",
+    "evaluation_mode",
+    "metric_name",
+    "metric_value",
+}
+FORBIDDEN_DEFAULT_FEATURES = {
+    "DateTime",
+    "trade_date",
+    "minute_index",
+    "split",
+    "call_label",
+    "put_label",
+    "call_next_ret",
+    "put_next_ret",
+    "idx_Close",
+    "call_Close",
+    "put_Close",
+    "weekday_numeric",
+    "z_weekday_numeric",
+}
+FORBIDDEN_DEFAULT_FEATURES |= {
+    f"{prefix}_{suffix}"
+    for prefix in ("idx", "call", "put")
+    for suffix in RAW_SOURCE_SUFFIXES
+}
+
+
+@dataclass(frozen=True)
+class DatasetBundle:
+    dataset_root: Path
+    frame: pd.DataFrame
+    manifest: dict[str, Any]
+    thresholds: dict[str, Any]
+    verification_report: dict[str, Any]
+
+
+def _read_json_file(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write_json_file(path: Path, payload: dict[str, Any]) -> None:
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _dump_model_artifact(path: Path, payload: dict[str, Any]) -> None:
+    try:
+        import joblib  # type: ignore
+
+        joblib.dump(payload, path)
+        return
+    except Exception:
+        pass
+
+    with path.open("wb") as handle:
+        pickle.dump(payload, handle)
+
+
+def _load_model_artifact(path: Path) -> dict[str, Any]:
+    try:
+        import joblib  # type: ignore
+
+        return joblib.load(path)
+    except Exception:
+        pass
+
+    with path.open("rb") as handle:
+        return pickle.load(handle)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _git_info(cwd: Path) -> dict[str, Any]:
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        dirty = bool(
+            subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+        )
+        return {"commit": commit, "dirty": dirty}
+    except Exception as exc:  # pragma: no cover - defensive only
+        return {"commit": None, "dirty": None, "error": str(exc)}
+
+
+def _feature_day_dirs(dataset_root: Path) -> list[Path]:
+    return sorted(
+        [
+            path
+            for path in dataset_root.iterdir()
+            if path.is_dir() and path.name and path.name[0].isdigit()
+        ]
+    )
+
+
+def load_feature_dataset(dataset_root: Path) -> DatasetBundle:
+    manifest_path = dataset_root / FEATURE_MANIFEST_FILENAME
+    thresholds_path = dataset_root / LABEL_THRESHOLDS_FILENAME
+    verification_path = dataset_root / VERIFICATION_REPORT_FILENAME
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Missing manifest: {manifest_path}")
+    if not thresholds_path.exists():
+        raise FileNotFoundError(f"Missing label thresholds: {thresholds_path}")
+    if not verification_path.exists():
+        raise FileNotFoundError(f"Missing verification report: {verification_path}")
+
+    day_dirs = _feature_day_dirs(dataset_root)
+    frames: list[pd.DataFrame] = []
+    for day_dir in day_dirs:
+        path = day_dir / FEATURES_FILENAME
+        if not path.exists():
+            raise FileNotFoundError(f"Missing feature day file: {path}")
+        frames.append(pd.read_csv(path, dtype={"DateTime": "string"}))
+
+    if not frames:
+        raise ValueError(f"No per-day feature files found under {dataset_root}")
+
+    frame = pd.concat(frames, ignore_index=True)
+    frame = frame.sort_values(["trade_date", "minute_index"], kind="stable").reset_index(drop=True)
+    return DatasetBundle(
+        dataset_root=dataset_root,
+        frame=frame,
+        manifest=_read_json_file(manifest_path),
+        thresholds=_read_json_file(thresholds_path),
+        verification_report=_read_json_file(verification_path),
+    )
+
+
+def _class_balance(frame: pd.DataFrame, label_column: str) -> dict[str, dict[str, int]]:
+    rows: dict[str, dict[str, int]] = {}
+    for split, group in frame.groupby("split"):
+        labeled = group[label_column].dropna().astype(int)
+        rows[str(split)] = {
+            "rows": int(len(group.index)),
+            "labeled_rows": int(labeled.shape[0]),
+            "class_-1": int((labeled == -1).sum()),
+            "class_0": int((labeled == 0).sum()),
+            "class_1": int((labeled == 1).sum()),
+        }
+    return rows
+
+
+def freeze_v1_dataset(
+    dataset_root: Path = CANONICAL_FEATURE_DATASET_ROOT,
+    *,
+    write_report: bool = True,
+) -> dict[str, Any]:
+    verification_report = verify_feature_dataset(dataset_root)
+    if verification_report["issues"]:
+        raise RuntimeError(
+            f"Feature dataset verification failed and cannot be frozen: {verification_report['summary']}"
+        )
+
+    bundle = load_feature_dataset(dataset_root)
+    day_dirs = _feature_day_dirs(dataset_root)
+    report = {
+        "frozen_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "dataset_root": str(dataset_root),
+        "git": _git_info(Path(__file__).resolve().parent),
+        "summary": {
+            "days": int(bundle.frame["trade_date"].nunique()),
+            "rows": int(len(bundle.frame.index)),
+            "train_rows": int((bundle.frame["split"] == "train").sum()),
+            "validation_rows": int((bundle.frame["split"] == "validation").sum()),
+            "test_rows": int((bundle.frame["split"] == "test").sum()),
+            "default_model_feature_columns": int(
+                len(bundle.manifest["default_model_feature_columns"])
+            ),
+        },
+        "label_thresholds": bundle.thresholds,
+        "verification_summary": verification_report["summary"],
+        "manifest_sha256": _sha256_file(dataset_root / FEATURE_MANIFEST_FILENAME),
+        "thresholds_sha256": _sha256_file(dataset_root / LABEL_THRESHOLDS_FILENAME),
+        "verification_sha256": _sha256_file(dataset_root / VERIFICATION_REPORT_FILENAME),
+        "day_hashes": {
+            day_dir.name: _sha256_file(day_dir / FEATURES_FILENAME)
+            for day_dir in day_dirs
+        },
+        "class_balance": {
+            target: _class_balance(bundle.frame, config["label_column"])
+            for target, config in TARGET_CONFIG.items()
+        },
+    }
+    if write_report:
+        _write_json_file(dataset_root / FREEZE_REPORT_FILENAME, report)
+    return report
+
+
+def _ordered_subset(columns: list[str], allowed: set[str]) -> list[str]:
+    return [column for column in columns if column in allowed]
+
+
+def build_feature_sets(manifest: dict[str, Any]) -> dict[str, list[str]]:
+    default_columns = list(manifest["default_model_feature_columns"])
+    default_set = set(default_columns)
+
+    local_state_z = _ordered_subset(
+        default_columns,
+        {f"z_{column}" for column in manifest["feature_groups"]["local_state_features"]},
+    )
+    cross_state_z = _ordered_subset(
+        default_columns,
+        {f"z_{column}" for column in manifest["feature_groups"]["cross_relation_features"]},
+    )
+    texture_z = _ordered_subset(
+        default_columns,
+        {f"z_{column}" for column in manifest["feature_groups"]["market_texture_features"]},
+    )
+    calendar_numeric_z = _ordered_subset(default_columns, {"z_dte_numeric", "z_dte_inverse"})
+    calendar_binary = _ordered_subset(
+        default_columns,
+        {"is_expiry_day", "is_near_expiry", "weekday_1", "weekday_2", "weekday_3", "weekday_4", "weekday_5"},
+    )
+
+    full_default = list(default_columns)
+    no_market_texture = [
+        column
+        for column in default_columns
+        if column not in set(texture_z)
+    ]
+    local_calendar = _ordered_subset(
+        full_default,
+        set(local_state_z) | set(calendar_numeric_z) | set(calendar_binary),
+    )
+    local_cross_calendar = _ordered_subset(
+        full_default,
+        set(local_state_z) | set(cross_state_z) | set(calendar_numeric_z) | set(calendar_binary),
+    )
+
+    feature_sets = {
+        "local_calendar": local_calendar,
+        "local_cross_calendar": local_cross_calendar,
+        "no_market_texture": no_market_texture,
+        "full_v1_default": full_default,
+    }
+    for name, columns in feature_sets.items():
+        validate_feature_columns(columns, manifest)
+        if not columns:
+            raise ValueError(f"Feature set {name} resolved to zero columns")
+        unknown = [column for column in columns if column not in default_set]
+        if unknown:
+            raise ValueError(f"Feature set {name} contains non-default columns: {unknown[:5]}")
+    return feature_sets
+
+
+def validate_feature_columns(columns: list[str], manifest: dict[str, Any]) -> None:
+    default_columns = set(manifest["default_model_feature_columns"])
+    missing = [column for column in columns if column not in default_columns]
+    if missing:
+        raise ValueError(f"Selected features are not in manifest default columns: {missing[:5]}")
+    forbidden = sorted(set(columns) & FORBIDDEN_DEFAULT_FEATURES)
+    if forbidden:
+        raise ValueError(f"Forbidden leakage-prone columns selected as features: {forbidden}")
+
+
+def _smoke_subset(frame: pd.DataFrame, days_per_split: int) -> pd.DataFrame:
+    selected: list[pd.DataFrame] = []
+    for split, group in frame.groupby("split", sort=False):
+        unique_days = list(group["trade_date"].drop_duplicates().head(days_per_split))
+        selected.append(group[group["trade_date"].isin(unique_days)])
+    subset = pd.concat(selected, ignore_index=True)
+    subset = subset.sort_values(["trade_date", "minute_index"], kind="stable").reset_index(drop=True)
+    return subset
+
+
+def _label_to_index(y: np.ndarray) -> np.ndarray:
+    return y.astype(np.int64) + 1
+
+
+def _stable_softmax(logits: np.ndarray) -> np.ndarray:
+    shifted = logits - logits.max(axis=1, keepdims=True)
+    exp_scores = np.exp(shifted)
+    return exp_scores / exp_scores.sum(axis=1, keepdims=True)
+
+
+def fit_softmax_linear(
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    epochs: int = 80,
+    learning_rate: float = 0.15,
+    l2: float = 1e-4,
+) -> dict[str, Any]:
+    if X.size == 0:
+        raise ValueError("Cannot fit softmax baseline on empty feature matrix")
+    n_rows, n_cols = X.shape
+    class_index = _label_to_index(y)
+    one_hot = np.zeros((n_rows, len(CLASS_LABELS)), dtype=np.float64)
+    one_hot[np.arange(n_rows), class_index] = 1.0
+
+    weights = np.zeros((n_cols, len(CLASS_LABELS)), dtype=np.float64)
+    bias = np.zeros(len(CLASS_LABELS), dtype=np.float64)
+    X64 = X.astype(np.float64, copy=False)
+
+    for _ in range(epochs):
+        logits = X64 @ weights + bias
+        probs = _stable_softmax(logits)
+        error = probs - one_hot
+        grad_w = (X64.T @ error) / n_rows + (l2 * weights)
+        grad_b = error.mean(axis=0)
+        weights -= learning_rate * grad_w
+        bias -= learning_rate * grad_b
+
+    return {
+        "weights": weights.astype(np.float32),
+        "bias": bias.astype(np.float32),
+        "epochs": epochs,
+        "learning_rate": learning_rate,
+        "l2": l2,
+    }
+
+
+def predict_softmax_linear(model: dict[str, Any], X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    logits = X.astype(np.float32, copy=False) @ model["weights"] + model["bias"]
+    predicted_index = np.argmax(logits, axis=1)
+    labels = predicted_index.astype(np.int64) - 1
+    score = logits.max(axis=1).astype(np.float64)
+    return labels, score
+
+
+def fit_logistic_regression_baseline(X: np.ndarray, y: np.ndarray) -> dict[str, Any]:
+    try:
+        from sklearn.linear_model import LogisticRegression  # type: ignore
+
+        model = LogisticRegression(
+            max_iter=500,
+            multi_class="multinomial",
+            solver="lbfgs",
+            random_state=42,
+        )
+        model.fit(X, y)
+        return {"backend": "sklearn", "model": model}
+    except Exception:
+        return {"backend": "softmax_fallback", "model": fit_softmax_linear(X, y, epochs=80, learning_rate=0.15)}
+
+
+def predict_logistic_regression_baseline(
+    model_bundle: dict[str, Any],
+    X: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    if model_bundle["backend"] == "sklearn":
+        model = model_bundle["model"]
+        predicted = model.predict(X).astype(np.int64)
+        score = model.decision_function(X)
+        if score.ndim == 1:
+            score = score.astype(np.float64)
+        else:
+            score = np.max(score, axis=1).astype(np.float64)
+        return predicted, score
+    return predict_softmax_linear(model_bundle["model"], X)
+
+
+def _distance_chunk(
+    query_chunk: np.ndarray,
+    reference_chunk: np.ndarray,
+    *,
+    mode: str,
+) -> np.ndarray:
+    delta = np.abs(
+        query_chunk[:, np.newaxis, :] - reference_chunk[np.newaxis, :, :]
+    ).astype(np.float32, copy=False)
+    if mode == "lorentzian":
+        return np.log1p(delta).sum(axis=2, dtype=np.float64)
+    if mode == "manhattan":
+        return delta.sum(axis=2, dtype=np.float64)
+    raise ValueError(f"Unsupported distance mode: {mode}")
+
+
+def _update_topk(
+    best_distances: np.ndarray,
+    best_indices: np.ndarray,
+    new_distances: np.ndarray,
+    new_indices: np.ndarray,
+    max_k: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    combined_distances = np.concatenate([best_distances, new_distances], axis=1)
+    combined_indices = np.concatenate([best_indices, new_indices], axis=1)
+    keep = np.argpartition(combined_distances, kth=max_k - 1, axis=1)[:, :max_k]
+    row_index = np.arange(combined_distances.shape[0])[:, np.newaxis]
+    updated_distances = combined_distances[row_index, keep]
+    updated_indices = combined_indices[row_index, keep]
+    order = np.argsort(updated_distances, axis=1)
+    return (
+        updated_distances[row_index, order],
+        updated_indices[row_index, order],
+    )
+
+
+def _batched_topk_neighbors(
+    query_matrix: np.ndarray,
+    reference_matrix: np.ndarray,
+    reference_indices: np.ndarray,
+    *,
+    max_k: int,
+    mode: str,
+    query_batch_size: int,
+    reference_chunk_size: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if reference_matrix.shape[0] == 0:
+        empty_indices = np.full((query_matrix.shape[0], 0), -1, dtype=np.int64)
+        empty_distances = np.full((query_matrix.shape[0], 0), np.nan, dtype=np.float64)
+        return empty_indices, empty_distances
+
+    all_indices = np.full((query_matrix.shape[0], max_k), -1, dtype=np.int64)
+    all_distances = np.full((query_matrix.shape[0], max_k), np.inf, dtype=np.float64)
+    effective_k = min(max_k, reference_matrix.shape[0])
+
+    for query_start in range(0, query_matrix.shape[0], query_batch_size):
+        query_end = min(query_start + query_batch_size, query_matrix.shape[0])
+        query_chunk = query_matrix[query_start:query_end]
+        best_distances = np.full((query_chunk.shape[0], effective_k), np.inf, dtype=np.float64)
+        best_indices = np.full((query_chunk.shape[0], effective_k), -1, dtype=np.int64)
+
+        for reference_start in range(0, reference_matrix.shape[0], reference_chunk_size):
+            reference_end = min(reference_start + reference_chunk_size, reference_matrix.shape[0])
+            reference_chunk = reference_matrix[reference_start:reference_end]
+            chunk_distances = _distance_chunk(query_chunk, reference_chunk, mode=mode)
+            chunk_indices = np.broadcast_to(
+                reference_indices[reference_start:reference_end],
+                chunk_distances.shape,
+            )
+            best_distances, best_indices = _update_topk(
+                best_distances,
+                best_indices,
+                chunk_distances,
+                chunk_indices,
+                effective_k,
+            )
+
+        all_indices[query_start:query_end, :effective_k] = best_indices
+        all_distances[query_start:query_end, :effective_k] = best_distances
+
+    return all_indices[:, :effective_k], all_distances[:, :effective_k]
+
+
+def _vote_from_neighbor_labels(
+    neighbor_labels: np.ndarray,
+    *,
+    k: int,
+    vote_threshold: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if neighbor_labels.shape[1] == 0:
+        return (
+            np.full(neighbor_labels.shape[0], np.nan, dtype=np.float64),
+            np.full(neighbor_labels.shape[0], np.nan, dtype=np.float64),
+        )
+    k_eff = min(k, neighbor_labels.shape[1])
+    score = neighbor_labels[:, :k_eff].sum(axis=1, dtype=np.float64)
+    prediction = np.where(score > vote_threshold, 1, np.where(score < -vote_threshold, -1, 0))
+    return prediction.astype(np.float64), score
+
+
+def _static_distance_predictions(
+    X_reference: np.ndarray,
+    y_reference: np.ndarray,
+    X_query: np.ndarray,
+    *,
+    k: int,
+    vote_threshold: int,
+    candidate_spacing: int,
+    mode: str,
+    query_batch_size: int,
+    reference_chunk_size: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if candidate_spacing <= 0:
+        raise ValueError("candidate_spacing must be positive")
+    candidate_reference_indices = np.arange(X_reference.shape[0], dtype=np.int64)[::candidate_spacing]
+    reference_matrix = X_reference[candidate_reference_indices]
+    top_indices, _ = _batched_topk_neighbors(
+        X_query,
+        reference_matrix,
+        candidate_reference_indices,
+        max_k=k,
+        mode=mode,
+        query_batch_size=query_batch_size,
+        reference_chunk_size=reference_chunk_size,
+    )
+    if top_indices.shape[1] == 0:
+        return (
+            np.full(X_query.shape[0], np.nan, dtype=np.float64),
+            np.full(X_query.shape[0], np.nan, dtype=np.float64),
+        )
+    neighbor_labels = y_reference[top_indices]
+    return _vote_from_neighbor_labels(neighbor_labels, k=k, vote_threshold=vote_threshold)
+
+
+def _walkforward_distance_predictions(
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    eval_positions: np.ndarray,
+    k: int,
+    vote_threshold: int,
+    candidate_spacing: int,
+    mode: str,
+    reference_chunk_size: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    predictions = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
+    scores = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
+    for offset, position in enumerate(eval_positions):
+        candidate_positions = np.arange(position, dtype=np.int64)[::candidate_spacing]
+        if candidate_positions.size == 0:
+            continue
+        query = X[position:position + 1]
+        reference = X[candidate_positions]
+        top_indices, _ = _batched_topk_neighbors(
+            query,
+            reference,
+            candidate_positions,
+            max_k=k,
+            mode=mode,
+            query_batch_size=1,
+            reference_chunk_size=reference_chunk_size,
+        )
+        neighbor_labels = y[top_indices]
+        prediction, score = _vote_from_neighbor_labels(
+            neighbor_labels,
+            k=k,
+            vote_threshold=vote_threshold,
+        )
+        predictions[offset] = prediction[0]
+        scores[offset] = score[0]
+    return predictions, scores
+
+
+def _majority_class(y: np.ndarray) -> int:
+    counts = {label: int((y == label).sum()) for label in CLASS_LABELS}
+    return max(CLASS_LABELS, key=lambda label: (counts[label], -abs(label), -label))
+
+
+def _persistence_predictions(y_true: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    predictions = np.full(y_true.shape[0], np.nan, dtype=np.float64)
+    scores = np.full(y_true.shape[0], np.nan, dtype=np.float64)
+    if y_true.shape[0] <= 1:
+        return predictions, scores
+    predictions[1:] = y_true[:-1]
+    scores[1:] = y_true[:-1]
+    return predictions, scores
+
+
+def _metric_value(name: str, y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    if y_true.size == 0:
+        return float("nan")
+    if name == "accuracy":
+        return float((y_true == y_pred).mean())
+    if name == "balanced_accuracy":
+        recalls: list[float] = []
+        for label in CLASS_LABELS:
+            mask = y_true == label
+            recalls.append(float((y_pred[mask] == label).mean()) if mask.any() else 0.0)
+        return float(np.mean(recalls))
+    if name == "macro_f1":
+        values = [_binary_f1_for_label(y_true, y_pred, label) for label in CLASS_LABELS]
+        return float(np.mean(values))
+    if name == "weighted_f1":
+        supports = np.array([(y_true == label).sum() for label in CLASS_LABELS], dtype=np.float64)
+        total = supports.sum()
+        if total <= 0:
+            return float("nan")
+        values = np.array([_binary_f1_for_label(y_true, y_pred, label) for label in CLASS_LABELS], dtype=np.float64)
+        return float(np.sum(values * supports) / total)
+    if name == "mcc":
+        confusion = confusion_matrix_counts(y_true, y_pred)
+        values = confusion.to_numpy(dtype=np.float64)
+        total = values.sum()
+        if total <= 0:
+            return float("nan")
+        trace = np.trace(values)
+        row_sums = values.sum(axis=1)
+        col_sums = values.sum(axis=0)
+        cov_ytyp = trace * total - np.dot(row_sums, col_sums)
+        cov_ypyp = total * total - np.dot(col_sums, col_sums)
+        cov_ytyt = total * total - np.dot(row_sums, row_sums)
+        denom = math.sqrt(max(cov_ytyt * cov_ypyp, 0.0))
+        return float(cov_ytyp / denom) if denom > 0.0 else 0.0
+    if name == "cohen_kappa":
+        confusion = confusion_matrix_counts(y_true, y_pred).to_numpy(dtype=np.float64)
+        total = confusion.sum()
+        if total <= 0:
+            return float("nan")
+        po = np.trace(confusion) / total
+        pe = np.dot(confusion.sum(axis=1), confusion.sum(axis=0)) / (total * total)
+        denom = 1.0 - pe
+        return float((po - pe) / denom) if denom != 0.0 else 0.0
+    raise ValueError(f"Unsupported metric: {name}")
+
+
+def _binary_precision_recall_f1(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    label: int,
+) -> tuple[float, float, float]:
+    true_positive = float(((y_true == label) & (y_pred == label)).sum())
+    false_positive = float(((y_true != label) & (y_pred == label)).sum())
+    false_negative = float(((y_true == label) & (y_pred != label)).sum())
+    precision = true_positive / (true_positive + false_positive) if (true_positive + false_positive) > 0 else 0.0
+    recall = true_positive / (true_positive + false_negative) if (true_positive + false_negative) > 0 else 0.0
+    if precision + recall == 0.0:
+        f1 = 0.0
+    else:
+        f1 = 2.0 * precision * recall / (precision + recall)
+    return precision, recall, f1
+
+
+def _binary_f1_for_label(y_true: np.ndarray, y_pred: np.ndarray, label: int) -> float:
+    return _binary_precision_recall_f1(y_true, y_pred, label)[2]
+
+
+def confusion_matrix_counts(y_true: np.ndarray, y_pred: np.ndarray) -> pd.DataFrame:
+    matrix = np.zeros((len(CLASS_LABELS), len(CLASS_LABELS)), dtype=np.int64)
+    for i, actual in enumerate(CLASS_LABELS):
+        for j, predicted in enumerate(CLASS_LABELS):
+            matrix[i, j] = int(((y_true == actual) & (y_pred == predicted)).sum())
+    return pd.DataFrame(
+        matrix,
+        index=pd.Index(CLASS_LABELS, name="actual"),
+        columns=pd.Index(CLASS_LABELS, name="predicted"),
+    )
+
+
+def compute_classification_metrics(
+    frame: pd.DataFrame,
+    *,
+    stage: str,
+    target: str,
+    model: str,
+    feature_set: str | None,
+    evaluation_mode: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    total_rows = int(len(frame.index))
+    covered = frame["y_pred"].notna()
+    covered_frame = frame.loc[covered].copy()
+    metrics: list[dict[str, Any]] = []
+    confusion_rows: list[dict[str, Any]] = []
+
+    base = {
+        "stage": stage,
+        "target": target,
+        "model": model,
+        "feature_set": feature_set or "",
+        "evaluation_mode": evaluation_mode,
+    }
+
+    metrics.append({**base, "metric_name": "rows_total", "metric_value": float(total_rows)})
+    metrics.append({**base, "metric_name": "rows_predicted", "metric_value": float(int(covered.sum()))})
+    metrics.append(
+        {
+            **base,
+            "metric_name": "prediction_coverage",
+            "metric_value": float(covered.mean()) if total_rows > 0 else float("nan"),
+        }
+    )
+
+    if covered_frame.empty:
+        return metrics, confusion_rows
+
+    y_true = covered_frame["y_true"].astype(int).to_numpy()
+    y_pred = covered_frame["y_pred"].astype(int).to_numpy()
+    for metric_name in ("accuracy", "balanced_accuracy", "macro_f1", "weighted_f1", "mcc", "cohen_kappa"):
+        metrics.append(
+            {**base, "metric_name": metric_name, "metric_value": _metric_value(metric_name, y_true, y_pred)}
+        )
+
+    metrics.append(
+        {
+            **base,
+            "metric_name": "non_neutral_prediction_rate",
+            "metric_value": float((y_pred != 0).mean()),
+        }
+    )
+
+    for label in CLASS_LABELS:
+        precision, recall, f1 = _binary_precision_recall_f1(y_true, y_pred, label)
+        support = int((y_true == label).sum())
+        metrics.extend(
+            [
+                {**base, "metric_name": f"class_{label}_precision", "metric_value": float(precision)},
+                {**base, "metric_name": f"class_{label}_recall", "metric_value": float(recall)},
+                {**base, "metric_name": f"class_{label}_f1", "metric_value": float(f1)},
+                {**base, "metric_name": f"class_{label}_support", "metric_value": float(support)},
+            ]
+        )
+
+    confusion = confusion_matrix_counts(y_true, y_pred)
+    for actual in CLASS_LABELS:
+        for predicted in CLASS_LABELS:
+            confusion_rows.append(
+                {
+                    **base,
+                    "actual": actual,
+                    "predicted": predicted,
+                    "count": int(confusion.loc[actual, predicted]),
+                }
+            )
+    return metrics, confusion_rows
+
+
+def _dte_bucket(series: pd.Series) -> pd.Series:
+    return np.where(series <= 0, "0", np.where(series <= 1, "1", "2+"))
+
+
+def _time_bucket(series: pd.Series) -> pd.Series:
+    return np.where(series <= 59, "open", np.where(series <= 179, "mid", "late"))
+
+
+def compute_return_diagnostics(
+    frame: pd.DataFrame,
+    *,
+    stage: str,
+    target: str,
+    model: str,
+    feature_set: str | None,
+    tau: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    covered = frame.loc[frame["y_pred"].notna()].copy()
+    if covered.empty:
+        return [], []
+
+    covered["gross_signal_return"] = covered["y_pred"].astype(float) * covered["next_ret"].astype(float)
+    covered["month"] = covered["trade_date"].astype(str).str.slice(0, 7)
+    covered["dte_bucket"] = _dte_bucket(pd.to_numeric(covered["dte_numeric"], errors="coerce"))
+    covered["time_bucket"] = _time_bucket(pd.to_numeric(covered["minute_index"], errors="coerce"))
+    covered["weekday_bucket"] = covered["weekday_numeric"].astype(int).astype(str)
+
+    base = {
+        "stage": stage,
+        "target": target,
+        "model": model,
+        "feature_set": feature_set or "",
+    }
+
+    by_prediction: list[dict[str, Any]] = []
+    for predicted_label, group in covered.groupby("y_pred", sort=True):
+        non_neutral = group[group["y_pred"] != 0]
+        directional_hit = (
+            float((np.sign(non_neutral["y_pred"]) == np.sign(non_neutral["next_ret"])).mean())
+            if not non_neutral.empty
+            else float("nan")
+        )
+        neutral_group = group[group["y_pred"] == 0]
+        neutral_hit = (
+            float((neutral_group["next_ret"].abs() <= tau).mean())
+            if not neutral_group.empty
+            else float("nan")
+        )
+        by_prediction.append(
+            {
+                **base,
+                "diagnostic_type": "predicted_class",
+                "segment_value": str(int(predicted_label)),
+                "rows": int(len(group.index)),
+                "avg_next_ret": float(group["next_ret"].mean()),
+                "median_next_ret": float(group["next_ret"].median()),
+                "avg_gross_signal_return": float(group["gross_signal_return"].mean()),
+                "directional_hit_rate": directional_hit,
+                "neutral_hit_rate": neutral_hit,
+            }
+        )
+
+    segment_rows: list[dict[str, Any]] = []
+    for segment_name in ("dte_bucket", "weekday_bucket", "time_bucket", "month"):
+        for segment_value, group in covered.groupby(segment_name, sort=True):
+            y_true = group["y_true"].astype(int).to_numpy()
+            y_pred = group["y_pred"].astype(int).to_numpy()
+            segment_rows.append(
+                {
+                    **base,
+                    "diagnostic_type": segment_name,
+                    "segment_value": str(segment_value),
+                    "rows": int(len(group.index)),
+                    "accuracy": _metric_value("accuracy", y_true, y_pred),
+                    "macro_f1": _metric_value("macro_f1", y_true, y_pred),
+                    "avg_gross_signal_return": float(group["gross_signal_return"].mean()),
+                    "non_neutral_prediction_rate": float((y_pred != 0).mean()),
+                }
+            )
+    return by_prediction, segment_rows
+
+
+def _prediction_frame(
+    source: pd.DataFrame,
+    *,
+    stage: str,
+    target: str,
+    model: str,
+    feature_set: str | None,
+    evaluation_mode: str,
+    y_pred: np.ndarray,
+    score: np.ndarray,
+    candidate_spacing: int | None,
+    k: int | None,
+    vote_threshold: int | None,
+) -> pd.DataFrame:
+    frame = source[
+        [
+            "DateTime",
+            "trade_date",
+            "minute_index",
+            "split",
+            "dte_numeric",
+            "weekday_numeric",
+            "next_ret",
+            "y_true",
+        ]
+    ].copy()
+    frame["stage"] = stage
+    frame["target"] = target
+    frame["model"] = model
+    frame["feature_set"] = feature_set or ""
+    frame["evaluation_mode"] = evaluation_mode
+    frame["candidate_spacing"] = np.nan if candidate_spacing is None else candidate_spacing
+    frame["k"] = np.nan if k is None else k
+    frame["vote_threshold"] = np.nan if vote_threshold is None else vote_threshold
+    frame["y_pred"] = y_pred
+    frame["score"] = score
+    return frame
+
+
+def _prepare_target_frame(
+    frame: pd.DataFrame,
+    *,
+    feature_columns: list[str],
+    target: str,
+) -> pd.DataFrame:
+    config = TARGET_CONFIG[target]
+    label_column = config["label_column"]
+    next_ret_column = config["next_ret_column"]
+    required_columns = [
+        "DateTime",
+        "trade_date",
+        "minute_index",
+        "split",
+        "dte_numeric",
+        "weekday_numeric",
+        next_ret_column,
+        label_column,
+        *feature_columns,
+    ]
+    work = frame[required_columns].copy()
+    work = work.loc[work[label_column].notna()].reset_index(drop=True)
+    for column in feature_columns:
+        if not np.isfinite(pd.to_numeric(work[column], errors="coerce")).all():
+            raise ValueError(f"Feature column {column} contains non-finite values in target frame")
+    work = work.rename(
+        columns={
+            label_column: "y_true",
+            next_ret_column: "next_ret",
+        }
+    )
+    work["y_true"] = work["y_true"].astype(int)
+    return work
+
+
+def _select_best_validation_config(grid: pd.DataFrame, target: str) -> dict[str, Any]:
+    target_rows = grid.loc[grid["target"] == target].copy()
+    if target_rows.empty:
+        raise ValueError(f"No validation grid rows found for target {target}")
+    ordered = target_rows.sort_values(
+        by=["macro_f1", "balanced_accuracy", "k"],
+        ascending=[False, False, True],
+        kind="stable",
+    ).reset_index(drop=True)
+    best = ordered.iloc[0]
+    return {
+        "target": target,
+        "model": "lorentzian_knn",
+        "feature_set": str(best["feature_set"]),
+        "distance_mode": "lorentzian",
+        "candidate_spacing": int(best["candidate_spacing"]),
+        "k": int(best["k"]),
+        "vote_threshold": int(best["vote_threshold"]),
+        "validation_macro_f1": float(best["macro_f1"]),
+        "validation_balanced_accuracy": float(best["balanced_accuracy"]),
+    }
+
+
+def _metrics_to_frame(rows: list[dict[str, Any]]) -> pd.DataFrame:
+    if not rows:
+        return pd.DataFrame(columns=sorted(REQUIRED_METRIC_COLUMNS))
+    return pd.DataFrame.from_records(rows)
+
+
+def _model_artifact(
+    *,
+    selected_config: dict[str, Any],
+    feature_columns: list[str],
+    reference_frame: pd.DataFrame,
+) -> dict[str, Any]:
+    return {
+        "selected_config": selected_config,
+        "feature_columns": feature_columns,
+        "reference_matrix": reference_frame[feature_columns].to_numpy(dtype=np.float32, copy=True),
+        "reference_labels": reference_frame["y_true"].astype(np.int8).to_numpy(copy=True),
+        "reference_metadata": reference_frame[["DateTime", "trade_date", "minute_index", "split"]].to_dict("records"),
+    }
+
+
+def _run_summary_markdown(
+    *,
+    run_id: str,
+    freeze_report: dict[str, Any],
+    selected_models: dict[str, Any],
+    metrics_frame: pd.DataFrame,
+) -> str:
+    lines = [
+        f"# Lorentzian V1 Run `{run_id}`",
+        "",
+        f"- Dataset rows: {freeze_report['summary']['rows']}",
+        f"- Train / validation / test rows: {freeze_report['summary']['train_rows']} / "
+        f"{freeze_report['summary']['validation_rows']} / {freeze_report['summary']['test_rows']}",
+        "",
+        "## Selected Models",
+    ]
+    for target in ("call", "put"):
+        selected = selected_models[target]
+        lines.append(
+            f"- `{target}`: feature_set=`{selected['feature_set']}`, k=`{selected['k']}`, "
+            f"vote_threshold=`{selected['vote_threshold']}`, candidate_spacing=`{selected['candidate_spacing']}`"
+        )
+    lines.append("")
+    lines.append("## Headline Metrics")
+    for stage in ("validation", "test_primary"):
+        for target in ("call", "put"):
+            subset = metrics_frame[
+                (metrics_frame["stage"] == stage)
+                & (metrics_frame["target"] == target)
+                & (metrics_frame["model"] == "lorentzian_knn")
+                & (metrics_frame["metric_name"].isin(["macro_f1", "balanced_accuracy", "accuracy"]))
+            ]
+            if subset.empty:
+                continue
+            pieces = ", ".join(
+                f"{row.metric_name}={row.metric_value:.6f}"
+                for row in subset.itertuples()
+            )
+            lines.append(f"- `{stage}` / `{target}`: {pieces}")
+    lines.append("")
+    lines.append("## Freeze")
+    lines.append(
+        f"- Manifest hash: `{freeze_report['manifest_sha256'][:12]}`"
+    )
+    lines.append(
+        f"- Thresholds: tau_call=`{freeze_report['label_thresholds']['tau_call']:.10f}`, "
+        f"tau_put=`{freeze_report['label_thresholds']['tau_put']:.10f}`"
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _sanitize_filename_part(value: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in value)
+    return cleaned.strip("_") or "default"
+
+
+def _write_stage_sliced_artifacts(
+    run_root: Path,
+    metrics_frame: pd.DataFrame,
+    predictions_frame: pd.DataFrame,
+    confusion_frame: pd.DataFrame,
+) -> None:
+    train_metrics = metrics_frame[metrics_frame["stage"].astype(str).str.startswith("train")].copy()
+    validation_metrics = metrics_frame[metrics_frame["stage"] == "validation"].copy()
+    test_metrics = metrics_frame[metrics_frame["stage"].isin(["test_primary", "test_train_only"])].copy()
+    train_metrics.to_csv(run_root / METRICS_TRAIN_FILENAME, index=False)
+    validation_metrics.to_csv(run_root / METRICS_VALIDATION_FILENAME, index=False)
+    test_metrics.to_csv(run_root / METRICS_TEST_FILENAME, index=False)
+
+    train_predictions = predictions_frame[predictions_frame["stage"].astype(str).str.startswith("train")].copy()
+    validation_predictions = predictions_frame[predictions_frame["stage"] == "validation"].copy()
+    test_primary_predictions = predictions_frame[predictions_frame["stage"] == "test_primary"].copy()
+    test_train_only_predictions = predictions_frame[predictions_frame["stage"] == "test_train_only"].copy()
+    train_predictions.to_csv(run_root / PREDICTIONS_TRAIN_FILENAME, index=False)
+    validation_predictions.to_csv(run_root / PREDICTIONS_VALIDATION_FILENAME, index=False)
+    test_primary_predictions.to_csv(run_root / PREDICTIONS_TEST_PRIMARY_FILENAME, index=False)
+    test_train_only_predictions.to_csv(run_root / PREDICTIONS_TEST_TRAIN_ONLY_FILENAME, index=False)
+
+    confusion_dir = run_root / CONFUSION_MATRICES_DIRNAME
+    confusion_dir.mkdir(parents=True, exist_ok=True)
+    if not confusion_frame.empty:
+        for (stage, target, model, feature_set), group in confusion_frame.groupby(
+            ["stage", "target", "model", "feature_set"],
+            sort=True,
+        ):
+            filename = (
+                f"{_sanitize_filename_part(str(stage))}__"
+                f"{_sanitize_filename_part(str(target))}__"
+                f"{_sanitize_filename_part(str(model))}__"
+                f"{_sanitize_filename_part(str(feature_set) or 'default')}.csv"
+            )
+            group.to_csv(confusion_dir / filename, index=False)
+
+
+def _append_generalization_gap_metrics(metrics_frame: pd.DataFrame) -> pd.DataFrame:
+    if metrics_frame.empty:
+        return metrics_frame
+
+    rows: list[dict[str, Any]] = []
+    key_columns = ["target", "model", "feature_set"]
+    metric_names = ["accuracy", "balanced_accuracy", "macro_f1"]
+    grouped = metrics_frame.groupby(key_columns, dropna=False, sort=False)
+    for key_values, group in grouped:
+        key_dict = dict(zip(key_columns, key_values))
+        if "train_walkforward" in set(group["stage"]):
+            train_stage = "train_walkforward"
+        elif "train_fit" in set(group["stage"]):
+            train_stage = "train_fit"
+        else:
+            continue
+        for eval_stage in ("validation", "test_primary", "test_train_only"):
+            eval_group = group[group["stage"] == eval_stage]
+            if eval_group.empty:
+                continue
+            evaluation_mode = str(eval_group["evaluation_mode"].iloc[0])
+            for metric_name in metric_names:
+                train_values = group[
+                    (group["stage"] == train_stage) & (group["metric_name"] == metric_name)
+                ]["metric_value"]
+                eval_values = eval_group[eval_group["metric_name"] == metric_name]["metric_value"]
+                if train_values.empty or eval_values.empty:
+                    continue
+                rows.append(
+                    {
+                        **key_dict,
+                        "stage": eval_stage,
+                        "evaluation_mode": evaluation_mode,
+                        "metric_name": f"{metric_name}_gap_vs_{train_stage}",
+                        "metric_value": float(train_values.iloc[0] - eval_values.iloc[0]),
+                    }
+                )
+    if not rows:
+        return metrics_frame
+    gap_frame = pd.DataFrame.from_records(rows)
+    return pd.concat([metrics_frame, gap_frame], ignore_index=True)
+
+
+def _verify_training_run(run_root: Path) -> dict[str, Any]:
+    issues: list[str] = []
+    if not run_root.exists():
+        return {
+            "summary": {
+                "run_root": str(run_root),
+                "issues_count": 1,
+                "metrics_rows": 0,
+                "prediction_rows": 0,
+            },
+            "issues": [f"Run root does not exist: {run_root}"],
+        }
+    required_files = [
+        FREEZE_REPORT_FILENAME,
+        RUN_CONFIG_FILENAME,
+        VALIDATION_GRID_FILENAME,
+        SELECTED_MODELS_FILENAME,
+        METRICS_FILENAME,
+        METRICS_TRAIN_FILENAME,
+        METRICS_VALIDATION_FILENAME,
+        METRICS_TEST_FILENAME,
+        CONFUSION_MATRIX_FILENAME,
+        PREDICTIONS_FILENAME,
+        PREDICTIONS_TRAIN_FILENAME,
+        PREDICTIONS_VALIDATION_FILENAME,
+        PREDICTIONS_TEST_PRIMARY_FILENAME,
+        PREDICTIONS_TEST_TRAIN_ONLY_FILENAME,
+        RETURN_DIAGNOSTICS_FILENAME,
+        SEGMENT_DIAGNOSTICS_FILENAME,
+        RUN_SUMMARY_FILENAME,
+        MODEL_CALL_FILENAME,
+        MODEL_PUT_FILENAME,
+    ]
+    for filename in required_files:
+        if not (run_root / filename).exists():
+            issues.append(f"Missing artifact: {filename}")
+
+    metrics_frame = pd.DataFrame()
+    predictions_frame = pd.DataFrame()
+    validation_grid = pd.DataFrame()
+    selected_models: dict[str, Any] | None = None
+    if (run_root / VALIDATION_GRID_FILENAME).exists():
+        validation_grid = pd.read_csv(run_root / VALIDATION_GRID_FILENAME)
+    if (run_root / SELECTED_MODELS_FILENAME).exists():
+        selected_models = _read_json_file(run_root / SELECTED_MODELS_FILENAME)
+    if (run_root / METRICS_FILENAME).exists():
+        metrics_frame = pd.read_csv(run_root / METRICS_FILENAME)
+        missing = REQUIRED_METRIC_COLUMNS - set(metrics_frame.columns)
+        if missing:
+            issues.append(f"metrics.csv missing columns: {sorted(missing)}")
+    if (run_root / PREDICTIONS_FILENAME).exists():
+        predictions_frame = pd.read_csv(run_root / PREDICTIONS_FILENAME, dtype={"DateTime": "string"})
+        missing = REQUIRED_PREDICTION_COLUMNS - set(predictions_frame.columns)
+        if missing:
+            issues.append(f"predictions.csv missing columns: {sorted(missing)}")
+
+    if not metrics_frame.empty:
+        for target in ("call", "put"):
+            subset = metrics_frame[
+                (metrics_frame["stage"] == "test_primary")
+                & (metrics_frame["target"] == target)
+                & (metrics_frame["model"] == "lorentzian_knn")
+            ]
+            if subset.empty:
+                issues.append(f"Missing test_primary Lorentzian metrics for target {target}")
+            gap_subset = metrics_frame[
+                (metrics_frame["stage"] == "test_primary")
+                & (metrics_frame["target"] == target)
+                & (metrics_frame["metric_name"] == "macro_f1_gap_vs_train_walkforward")
+            ]
+            if gap_subset.empty:
+                issues.append(f"Missing macro-F1 generalization gap metric for target {target}")
+
+    if not validation_grid.empty:
+        feature_sets = set(validation_grid.get("feature_set", pd.Series(dtype="string")).astype(str).unique())
+        if feature_sets != {"full_v1_default"}:
+            issues.append(
+                f"validation_grid.csv should tune only full_v1_default, found {sorted(feature_sets)}"
+            )
+
+    if selected_models is not None:
+        for target in ("call", "put"):
+            model_payload = selected_models.get(target)
+            if not isinstance(model_payload, dict):
+                issues.append(f"selected_models.json missing payload for target {target}")
+                continue
+            if model_payload.get("feature_set") != "full_v1_default":
+                issues.append(
+                    f"selected_models.json target {target} feature_set={model_payload.get('feature_set')} "
+                    "expected full_v1_default"
+                )
+
+    for filename in (MODEL_CALL_FILENAME, MODEL_PUT_FILENAME):
+        path = run_root / filename
+        if path.exists():
+            try:
+                payload = _load_model_artifact(path)
+                if "feature_columns" not in payload or "reference_matrix" not in payload:
+                    issues.append(f"{filename} missing expected keys")
+            except Exception as exc:
+                issues.append(f"Failed to load {filename}: {exc}")
+
+    confusion_dir = run_root / CONFUSION_MATRICES_DIRNAME
+    if not confusion_dir.exists():
+        issues.append(f"Missing confusion matrix directory: {confusion_dir}")
+    elif not any(confusion_dir.glob("*.csv")):
+        issues.append(f"No confusion matrix csv files found under {confusion_dir}")
+
+    report = {
+        "summary": {
+            "run_root": str(run_root),
+            "issues_count": len(issues),
+            "metrics_rows": int(len(metrics_frame.index)),
+            "prediction_rows": int(len(predictions_frame.index)),
+        },
+        "issues": issues,
+    }
+    _write_json_file(run_root / TRAINING_VERIFICATION_FILENAME, report)
+    return report
+
+
+def train_lorentzian_suite(
+    *,
+    dataset_root: Path = CANONICAL_FEATURE_DATASET_ROOT,
+    output_root: Path = CANONICAL_LC_V1_OUTPUT_ROOT,
+    run_id: str | None = None,
+    smoke: bool = False,
+    smoke_days_per_split: int = 5,
+    train_eval_rows: int | None = None,
+    query_batch_size: int = 8,
+    reference_chunk_size: int = 512,
+) -> dict[str, Any]:
+    freeze_report = freeze_v1_dataset(dataset_root, write_report=True)
+    bundle = load_feature_dataset(dataset_root)
+    frame = bundle.frame.copy()
+    if smoke:
+        frame = _smoke_subset(frame, smoke_days_per_split)
+
+    run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_root = output_root / run_id
+    run_root.mkdir(parents=True, exist_ok=True)
+
+    feature_sets = build_feature_sets(bundle.manifest)
+    tuning_feature_set_name = "full_v1_default"
+    k_grid = [8, 16] if smoke else [8, 16, 32, 64, 128]
+    vote_threshold_grid = [0, 1] if smoke else [0, 1, 2]
+    candidate_spacing_grid = [1, 4] if smoke else [1, 2, 4]
+    ablation_feature_set_names = ["local_calendar", "full_v1_default"] if smoke else list(feature_sets.keys())
+
+    validation_grid_rows: list[dict[str, Any]] = []
+    feature_columns = feature_sets[tuning_feature_set_name]
+    work = _prepare_target_frame(frame, feature_columns=feature_columns, target="call")
+    train_mask = work["split"] == "train"
+    validation_mask = work["split"] == "validation"
+    X_train = work.loc[train_mask, feature_columns].to_numpy(dtype=np.float32)
+    X_validation = work.loc[validation_mask, feature_columns].to_numpy(dtype=np.float32)
+
+    if X_train.shape[0] == 0 or X_validation.shape[0] == 0:
+        raise ValueError("Training and validation rows are required for model selection")
+
+    neighbor_cache: dict[tuple[str, int], np.ndarray] = {}
+    for candidate_spacing in candidate_spacing_grid:
+        candidate_indices = np.arange(X_train.shape[0], dtype=np.int64)[::candidate_spacing]
+        for distance_mode in ("lorentzian",):
+            top_indices, _ = _batched_topk_neighbors(
+                X_validation,
+                X_train[candidate_indices],
+                candidate_indices,
+                max_k=max(k_grid),
+                mode=distance_mode,
+                query_batch_size=query_batch_size,
+                reference_chunk_size=reference_chunk_size,
+            )
+            neighbor_cache[(distance_mode, candidate_spacing)] = top_indices
+
+    for target in ("call", "put"):
+        target_work = _prepare_target_frame(frame, feature_columns=feature_columns, target=target)
+        y_train = target_work.loc[target_work["split"] == "train", "y_true"].astype(int).to_numpy()
+        y_validation = target_work.loc[target_work["split"] == "validation", "y_true"].astype(int).to_numpy()
+        for candidate_spacing in candidate_spacing_grid:
+            neighbor_labels = y_train[neighbor_cache[("lorentzian", candidate_spacing)]]
+            for k in k_grid:
+                for vote_threshold in vote_threshold_grid:
+                    y_pred, _ = _vote_from_neighbor_labels(
+                        neighbor_labels,
+                        k=k,
+                        vote_threshold=vote_threshold,
+                    )
+                    covered = ~np.isnan(y_pred)
+                    if not covered.any():
+                        macro_f1 = float("nan")
+                        balanced_accuracy = float("nan")
+                    else:
+                        macro_f1 = _metric_value(
+                            "macro_f1",
+                            y_validation[covered],
+                            y_pred[covered].astype(int),
+                        )
+                        balanced_accuracy = _metric_value(
+                            "balanced_accuracy",
+                            y_validation[covered],
+                            y_pred[covered].astype(int),
+                        )
+                    validation_grid_rows.append(
+                        {
+                            "target": target,
+                            "feature_set": tuning_feature_set_name,
+                            "distance_mode": "lorentzian",
+                            "candidate_spacing": candidate_spacing,
+                            "k": k,
+                            "vote_threshold": vote_threshold,
+                            "macro_f1": macro_f1,
+                            "balanced_accuracy": balanced_accuracy,
+                        }
+                    )
+
+    validation_grid = pd.DataFrame.from_records(validation_grid_rows)
+    selected_models = {
+        target: _select_best_validation_config(validation_grid, target)
+        for target in ("call", "put")
+    }
+
+    metrics_rows: list[dict[str, Any]] = []
+    confusion_rows: list[dict[str, Any]] = []
+    prediction_frames: list[pd.DataFrame] = []
+    return_rows: list[dict[str, Any]] = []
+    segment_rows: list[dict[str, Any]] = []
+
+    baseline_models = ("majority_class", "persistence", "logistic_regression", "manhattan_knn")
+    for target in ("call", "put"):
+        selected = selected_models[target]
+        feature_columns = feature_sets[selected["feature_set"]]
+        target_work = _prepare_target_frame(frame, feature_columns=feature_columns, target=target)
+        tau = float(bundle.thresholds[TARGET_CONFIG[target]["threshold_key"]])
+
+        train_frame = target_work.loc[target_work["split"] == "train"].reset_index(drop=True)
+        validation_frame = target_work.loc[target_work["split"] == "validation"].reset_index(drop=True)
+        train_validation_frame = target_work.loc[target_work["split"].isin(["train", "validation"])].reset_index(drop=True)
+        test_frame = target_work.loc[target_work["split"] == "test"].reset_index(drop=True)
+
+        X_train = train_frame[feature_columns].to_numpy(dtype=np.float32)
+        y_train = train_frame["y_true"].to_numpy(dtype=np.int64)
+        X_validation = validation_frame[feature_columns].to_numpy(dtype=np.float32)
+        X_train_validation = train_validation_frame[feature_columns].to_numpy(dtype=np.float32)
+        y_train_validation = train_validation_frame["y_true"].to_numpy(dtype=np.int64)
+        X_test = test_frame[feature_columns].to_numpy(dtype=np.float32)
+
+        lorentzian_train_positions = np.arange(X_train.shape[0], dtype=np.int64)
+        if train_eval_rows is not None and train_eval_rows > 0 and train_eval_rows < lorentzian_train_positions.shape[0]:
+            lorentzian_train_positions = lorentzian_train_positions[-train_eval_rows:]
+
+        for model_name in ("lorentzian_knn", *baseline_models):
+            if model_name == "lorentzian_knn":
+                distance_mode = "lorentzian"
+                y_pred_train, score_train = _walkforward_distance_predictions(
+                    X_train,
+                    y_train,
+                    eval_positions=lorentzian_train_positions,
+                    k=selected["k"],
+                    vote_threshold=selected["vote_threshold"],
+                    candidate_spacing=selected["candidate_spacing"],
+                    mode=distance_mode,
+                    reference_chunk_size=reference_chunk_size,
+                )
+                train_eval_frame = train_frame.iloc[lorentzian_train_positions].reset_index(drop=True)
+                prediction_frame = _prediction_frame(
+                    train_eval_frame,
+                    stage="train_walkforward",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    evaluation_mode="walkforward",
+                    y_pred=y_pred_train,
+                    score=score_train,
+                    candidate_spacing=selected["candidate_spacing"],
+                    k=selected["k"],
+                    vote_threshold=selected["vote_threshold"],
+                )
+                prediction_frames.append(prediction_frame)
+                metrics, confusion = compute_classification_metrics(
+                    prediction_frame,
+                    stage="train_walkforward",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    evaluation_mode="walkforward",
+                )
+                metrics_rows.extend(metrics)
+                confusion_rows.extend(confusion)
+                grouped_returns, grouped_segments = compute_return_diagnostics(
+                    prediction_frame,
+                    stage="train_walkforward",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    tau=tau,
+                )
+                return_rows.extend(grouped_returns)
+                segment_rows.extend(grouped_segments)
+
+                y_pred_validation, score_validation = _static_distance_predictions(
+                    X_train,
+                    y_train,
+                    X_validation,
+                    k=selected["k"],
+                    vote_threshold=selected["vote_threshold"],
+                    candidate_spacing=selected["candidate_spacing"],
+                    mode=distance_mode,
+                    query_batch_size=query_batch_size,
+                    reference_chunk_size=reference_chunk_size,
+                )
+                validation_prediction_frame = _prediction_frame(
+                    validation_frame,
+                    stage="validation",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    evaluation_mode="static_train_only",
+                    y_pred=y_pred_validation,
+                    score=score_validation,
+                    candidate_spacing=selected["candidate_spacing"],
+                    k=selected["k"],
+                    vote_threshold=selected["vote_threshold"],
+                )
+                prediction_frames.append(validation_prediction_frame)
+                metrics, confusion = compute_classification_metrics(
+                    validation_prediction_frame,
+                    stage="validation",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    evaluation_mode="static_train_only",
+                )
+                metrics_rows.extend(metrics)
+                confusion_rows.extend(confusion)
+                grouped_returns, grouped_segments = compute_return_diagnostics(
+                    validation_prediction_frame,
+                    stage="validation",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    tau=tau,
+                )
+                return_rows.extend(grouped_returns)
+                segment_rows.extend(grouped_segments)
+
+                for stage_name, reference_X, reference_y, evaluation_mode in (
+                    ("test_primary", X_train_validation, y_train_validation, "static_train_plus_validation"),
+                    ("test_train_only", X_train, y_train, "static_train_only"),
+                ):
+                    y_pred_test, score_test = _static_distance_predictions(
+                        reference_X,
+                        reference_y,
+                        X_test,
+                        k=selected["k"],
+                        vote_threshold=selected["vote_threshold"],
+                        candidate_spacing=selected["candidate_spacing"],
+                        mode=distance_mode,
+                        query_batch_size=query_batch_size,
+                        reference_chunk_size=reference_chunk_size,
+                    )
+                    test_prediction_frame = _prediction_frame(
+                        test_frame,
+                        stage=stage_name,
+                        target=target,
+                        model=model_name,
+                        feature_set=selected["feature_set"],
+                        evaluation_mode=evaluation_mode,
+                        y_pred=y_pred_test,
+                        score=score_test,
+                        candidate_spacing=selected["candidate_spacing"],
+                        k=selected["k"],
+                        vote_threshold=selected["vote_threshold"],
+                    )
+                    prediction_frames.append(test_prediction_frame)
+                    metrics, confusion = compute_classification_metrics(
+                        test_prediction_frame,
+                        stage=stage_name,
+                        target=target,
+                        model=model_name,
+                        feature_set=selected["feature_set"],
+                        evaluation_mode=evaluation_mode,
+                    )
+                    metrics_rows.extend(metrics)
+                    confusion_rows.extend(confusion)
+                    grouped_returns, grouped_segments = compute_return_diagnostics(
+                        test_prediction_frame,
+                        stage=stage_name,
+                        target=target,
+                        model=model_name,
+                        feature_set=selected["feature_set"],
+                        tau=tau,
+                    )
+                    return_rows.extend(grouped_returns)
+                    segment_rows.extend(grouped_segments)
+                continue
+
+            if model_name == "majority_class":
+                majority_train = _majority_class(y_train)
+                majority_train_validation = _majority_class(y_train_validation)
+
+                train_predictions = np.full(lorentzian_train_positions.shape[0], np.nan, dtype=np.float64)
+                train_scores = np.full(lorentzian_train_positions.shape[0], np.nan, dtype=np.float64)
+                for idx, position in enumerate(lorentzian_train_positions):
+                    if position == 0:
+                        continue
+                    train_predictions[idx] = _majority_class(y_train[:position])
+                    train_scores[idx] = train_predictions[idx]
+                train_eval_frame = train_frame.iloc[lorentzian_train_positions].reset_index(drop=True)
+                prediction_frame = _prediction_frame(
+                    train_eval_frame,
+                    stage="train_walkforward",
+                    target=target,
+                    model=model_name,
+                    feature_set=None,
+                    evaluation_mode="walkforward",
+                    y_pred=train_predictions,
+                    score=train_scores,
+                    candidate_spacing=None,
+                    k=None,
+                    vote_threshold=None,
+                )
+                prediction_frames.append(prediction_frame)
+                metrics, confusion = compute_classification_metrics(
+                    prediction_frame,
+                    stage="train_walkforward",
+                    target=target,
+                    model=model_name,
+                    feature_set=None,
+                    evaluation_mode="walkforward",
+                )
+                metrics_rows.extend(metrics)
+                confusion_rows.extend(confusion)
+                grouped_returns, grouped_segments = compute_return_diagnostics(
+                    prediction_frame,
+                    stage="train_walkforward",
+                    target=target,
+                    model=model_name,
+                    feature_set=None,
+                    tau=tau,
+                )
+                return_rows.extend(grouped_returns)
+                segment_rows.extend(grouped_segments)
+
+                for stage_name, stage_frame, constant_value in (
+                    ("validation", validation_frame, majority_train),
+                    ("test_primary", test_frame, majority_train_validation),
+                    ("test_train_only", test_frame, majority_train),
+                ):
+                    values = np.full(len(stage_frame.index), float(constant_value), dtype=np.float64)
+                    prediction_frame = _prediction_frame(
+                        stage_frame,
+                        stage=stage_name,
+                        target=target,
+                        model=model_name,
+                        feature_set=None,
+                        evaluation_mode="static_constant",
+                        y_pred=values,
+                        score=values,
+                        candidate_spacing=None,
+                        k=None,
+                        vote_threshold=None,
+                    )
+                    prediction_frames.append(prediction_frame)
+                    metrics, confusion = compute_classification_metrics(
+                        prediction_frame,
+                        stage=stage_name,
+                        target=target,
+                        model=model_name,
+                        feature_set=None,
+                        evaluation_mode="static_constant",
+                    )
+                    metrics_rows.extend(metrics)
+                    confusion_rows.extend(confusion)
+                    grouped_returns, grouped_segments = compute_return_diagnostics(
+                        prediction_frame,
+                        stage=stage_name,
+                        target=target,
+                        model=model_name,
+                        feature_set=None,
+                        tau=tau,
+                    )
+                    return_rows.extend(grouped_returns)
+                    segment_rows.extend(grouped_segments)
+                continue
+
+            if model_name == "persistence":
+                train_predictions, train_scores = _persistence_predictions(train_frame["y_true"].to_numpy(dtype=np.float64))
+                if train_eval_rows is not None and train_eval_rows > 0 and train_eval_rows < train_frame.shape[0]:
+                    train_frame_for_eval = train_frame.iloc[-train_eval_rows:].reset_index(drop=True)
+                    train_predictions = train_predictions[-train_eval_rows:]
+                    train_scores = train_scores[-train_eval_rows:]
+                else:
+                    train_frame_for_eval = train_frame
+                prediction_frame = _prediction_frame(
+                    train_frame_for_eval,
+                    stage="train_walkforward",
+                    target=target,
+                    model=model_name,
+                    feature_set=None,
+                    evaluation_mode="walkforward",
+                    y_pred=train_predictions,
+                    score=train_scores,
+                    candidate_spacing=None,
+                    k=None,
+                    vote_threshold=None,
+                )
+                prediction_frames.append(prediction_frame)
+                metrics, confusion = compute_classification_metrics(
+                    prediction_frame,
+                    stage="train_walkforward",
+                    target=target,
+                    model=model_name,
+                    feature_set=None,
+                    evaluation_mode="walkforward",
+                )
+                metrics_rows.extend(metrics)
+                confusion_rows.extend(confusion)
+                grouped_returns, grouped_segments = compute_return_diagnostics(
+                    prediction_frame,
+                    stage="train_walkforward",
+                    target=target,
+                    model=model_name,
+                    feature_set=None,
+                    tau=tau,
+                )
+                return_rows.extend(grouped_returns)
+                segment_rows.extend(grouped_segments)
+
+                validation_labels = pd.concat(
+                    [
+                        train_frame[["y_true"]],
+                        validation_frame[["y_true"]],
+                    ],
+                    ignore_index=True,
+                )["y_true"].to_numpy(dtype=np.float64)
+                validation_predictions = np.full(validation_frame.shape[0], np.nan, dtype=np.float64)
+                validation_scores = np.full(validation_frame.shape[0], np.nan, dtype=np.float64)
+                if validation_frame.shape[0] > 0:
+                    validation_predictions[0] = train_frame["y_true"].iloc[-1]
+                    validation_scores[0] = validation_predictions[0]
+                if validation_frame.shape[0] > 1:
+                    validation_predictions[1:] = validation_frame["y_true"].to_numpy(dtype=np.float64)[:-1]
+                    validation_scores[1:] = validation_predictions[1:]
+                prediction_frame = _prediction_frame(
+                    validation_frame,
+                    stage="validation",
+                    target=target,
+                    model=model_name,
+                    feature_set=None,
+                    evaluation_mode="walkforward_available_label",
+                    y_pred=validation_predictions,
+                    score=validation_scores,
+                    candidate_spacing=None,
+                    k=None,
+                    vote_threshold=None,
+                )
+                prediction_frames.append(prediction_frame)
+                metrics, confusion = compute_classification_metrics(
+                    prediction_frame,
+                    stage="validation",
+                    target=target,
+                    model=model_name,
+                    feature_set=None,
+                    evaluation_mode="walkforward_available_label",
+                )
+                metrics_rows.extend(metrics)
+                confusion_rows.extend(confusion)
+                grouped_returns, grouped_segments = compute_return_diagnostics(
+                    prediction_frame,
+                    stage="validation",
+                    target=target,
+                    model=model_name,
+                    feature_set=None,
+                    tau=tau,
+                )
+                return_rows.extend(grouped_returns)
+                segment_rows.extend(grouped_segments)
+
+                for stage_name, prefix_frame in (
+                    ("test_primary", train_validation_frame),
+                    ("test_train_only", train_frame),
+                ):
+                    test_predictions = np.full(test_frame.shape[0], np.nan, dtype=np.float64)
+                    test_scores = np.full(test_frame.shape[0], np.nan, dtype=np.float64)
+                    if test_frame.shape[0] > 0:
+                        test_predictions[0] = prefix_frame["y_true"].iloc[-1]
+                        test_scores[0] = test_predictions[0]
+                    if test_frame.shape[0] > 1:
+                        test_predictions[1:] = test_frame["y_true"].to_numpy(dtype=np.float64)[:-1]
+                        test_scores[1:] = test_predictions[1:]
+                    prediction_frame = _prediction_frame(
+                        test_frame,
+                        stage=stage_name,
+                        target=target,
+                        model=model_name,
+                        feature_set=None,
+                        evaluation_mode="walkforward_available_label",
+                        y_pred=test_predictions,
+                        score=test_scores,
+                        candidate_spacing=None,
+                        k=None,
+                        vote_threshold=None,
+                    )
+                    prediction_frames.append(prediction_frame)
+                    metrics, confusion = compute_classification_metrics(
+                        prediction_frame,
+                        stage=stage_name,
+                        target=target,
+                        model=model_name,
+                        feature_set=None,
+                        evaluation_mode="walkforward_available_label",
+                    )
+                    metrics_rows.extend(metrics)
+                    confusion_rows.extend(confusion)
+                    grouped_returns, grouped_segments = compute_return_diagnostics(
+                        prediction_frame,
+                        stage=stage_name,
+                        target=target,
+                        model=model_name,
+                        feature_set=None,
+                        tau=tau,
+                    )
+                    return_rows.extend(grouped_returns)
+                    segment_rows.extend(grouped_segments)
+                continue
+
+            if model_name == "logistic_regression":
+                train_logistic = fit_logistic_regression_baseline(X_train, y_train)
+                y_pred_train, score_train = predict_logistic_regression_baseline(train_logistic, X_train)
+                prediction_frame = _prediction_frame(
+                    train_frame,
+                    stage="train_fit",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    evaluation_mode="fit_in_sample",
+                    y_pred=y_pred_train.astype(np.float64),
+                    score=score_train.astype(np.float64),
+                    candidate_spacing=None,
+                    k=None,
+                    vote_threshold=None,
+                )
+                prediction_frames.append(prediction_frame)
+                metrics, confusion = compute_classification_metrics(
+                    prediction_frame,
+                    stage="train_fit",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    evaluation_mode="fit_in_sample",
+                )
+                metrics_rows.extend(metrics)
+                confusion_rows.extend(confusion)
+                grouped_returns, grouped_segments = compute_return_diagnostics(
+                    prediction_frame,
+                    stage="train_fit",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    tau=tau,
+                )
+                return_rows.extend(grouped_returns)
+                segment_rows.extend(grouped_segments)
+
+                validation_predictions, validation_scores = predict_logistic_regression_baseline(
+                    train_logistic,
+                    X_validation,
+                )
+                prediction_frame = _prediction_frame(
+                    validation_frame,
+                    stage="validation",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    evaluation_mode="train_only_fit",
+                    y_pred=validation_predictions.astype(np.float64),
+                    score=validation_scores.astype(np.float64),
+                    candidate_spacing=None,
+                    k=None,
+                    vote_threshold=None,
+                )
+                prediction_frames.append(prediction_frame)
+                metrics, confusion = compute_classification_metrics(
+                    prediction_frame,
+                    stage="validation",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    evaluation_mode="train_only_fit",
+                )
+                metrics_rows.extend(metrics)
+                confusion_rows.extend(confusion)
+                grouped_returns, grouped_segments = compute_return_diagnostics(
+                    prediction_frame,
+                    stage="validation",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    tau=tau,
+                )
+                return_rows.extend(grouped_returns)
+                segment_rows.extend(grouped_segments)
+
+                train_validation_logistic = fit_logistic_regression_baseline(
+                    X_train_validation,
+                    y_train_validation,
+                )
+                for stage_name, model_fit, evaluation_mode in (
+                    ("test_primary", train_validation_logistic, "train_plus_validation_fit"),
+                    ("test_train_only", train_logistic, "train_only_fit"),
+                ):
+                    y_pred_test, score_test = predict_logistic_regression_baseline(model_fit, X_test)
+                    prediction_frame = _prediction_frame(
+                        test_frame,
+                        stage=stage_name,
+                        target=target,
+                        model=model_name,
+                        feature_set=selected["feature_set"],
+                        evaluation_mode=evaluation_mode,
+                        y_pred=y_pred_test.astype(np.float64),
+                        score=score_test.astype(np.float64),
+                        candidate_spacing=None,
+                        k=None,
+                        vote_threshold=None,
+                    )
+                    prediction_frames.append(prediction_frame)
+                    metrics, confusion = compute_classification_metrics(
+                        prediction_frame,
+                        stage=stage_name,
+                        target=target,
+                        model=model_name,
+                        feature_set=selected["feature_set"],
+                        evaluation_mode=evaluation_mode,
+                    )
+                    metrics_rows.extend(metrics)
+                    confusion_rows.extend(confusion)
+                    grouped_returns, grouped_segments = compute_return_diagnostics(
+                        prediction_frame,
+                        stage=stage_name,
+                        target=target,
+                        model=model_name,
+                        feature_set=selected["feature_set"],
+                        tau=tau,
+                    )
+                    return_rows.extend(grouped_returns)
+                    segment_rows.extend(grouped_segments)
+                continue
+
+            if model_name == "manhattan_knn":
+                distance_mode = "manhattan"
+                y_pred_train, score_train = _walkforward_distance_predictions(
+                    X_train,
+                    y_train,
+                    eval_positions=lorentzian_train_positions,
+                    k=selected["k"],
+                    vote_threshold=selected["vote_threshold"],
+                    candidate_spacing=selected["candidate_spacing"],
+                    mode=distance_mode,
+                    reference_chunk_size=reference_chunk_size,
+                )
+                train_eval_frame = train_frame.iloc[lorentzian_train_positions].reset_index(drop=True)
+                prediction_frame = _prediction_frame(
+                    train_eval_frame,
+                    stage="train_walkforward",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    evaluation_mode="walkforward",
+                    y_pred=y_pred_train,
+                    score=score_train,
+                    candidate_spacing=selected["candidate_spacing"],
+                    k=selected["k"],
+                    vote_threshold=selected["vote_threshold"],
+                )
+                prediction_frames.append(prediction_frame)
+                metrics, confusion = compute_classification_metrics(
+                    prediction_frame,
+                    stage="train_walkforward",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    evaluation_mode="walkforward",
+                )
+                metrics_rows.extend(metrics)
+                confusion_rows.extend(confusion)
+                grouped_returns, grouped_segments = compute_return_diagnostics(
+                    prediction_frame,
+                    stage="train_walkforward",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    tau=tau,
+                )
+                return_rows.extend(grouped_returns)
+                segment_rows.extend(grouped_segments)
+
+                y_pred_validation, score_validation = _static_distance_predictions(
+                    X_train,
+                    y_train,
+                    X_validation,
+                    k=selected["k"],
+                    vote_threshold=selected["vote_threshold"],
+                    candidate_spacing=selected["candidate_spacing"],
+                    mode=distance_mode,
+                    query_batch_size=query_batch_size,
+                    reference_chunk_size=reference_chunk_size,
+                )
+                validation_prediction_frame = _prediction_frame(
+                    validation_frame,
+                    stage="validation",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    evaluation_mode="static_train_only",
+                    y_pred=y_pred_validation,
+                    score=score_validation,
+                    candidate_spacing=selected["candidate_spacing"],
+                    k=selected["k"],
+                    vote_threshold=selected["vote_threshold"],
+                )
+                prediction_frames.append(validation_prediction_frame)
+                metrics, confusion = compute_classification_metrics(
+                    validation_prediction_frame,
+                    stage="validation",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    evaluation_mode="static_train_only",
+                )
+                metrics_rows.extend(metrics)
+                confusion_rows.extend(confusion)
+                grouped_returns, grouped_segments = compute_return_diagnostics(
+                    validation_prediction_frame,
+                    stage="validation",
+                    target=target,
+                    model=model_name,
+                    feature_set=selected["feature_set"],
+                    tau=tau,
+                )
+                return_rows.extend(grouped_returns)
+                segment_rows.extend(grouped_segments)
+
+                for stage_name, reference_X, reference_y, evaluation_mode in (
+                    ("test_primary", X_train_validation, y_train_validation, "static_train_plus_validation"),
+                    ("test_train_only", X_train, y_train, "static_train_only"),
+                ):
+                    y_pred_test, score_test = _static_distance_predictions(
+                        reference_X,
+                        reference_y,
+                        X_test,
+                        k=selected["k"],
+                        vote_threshold=selected["vote_threshold"],
+                        candidate_spacing=selected["candidate_spacing"],
+                        mode=distance_mode,
+                        query_batch_size=query_batch_size,
+                        reference_chunk_size=reference_chunk_size,
+                    )
+                    prediction_frame = _prediction_frame(
+                        test_frame,
+                        stage=stage_name,
+                        target=target,
+                        model=model_name,
+                        feature_set=selected["feature_set"],
+                        evaluation_mode=evaluation_mode,
+                        y_pred=y_pred_test,
+                        score=score_test,
+                        candidate_spacing=selected["candidate_spacing"],
+                        k=selected["k"],
+                        vote_threshold=selected["vote_threshold"],
+                    )
+                    prediction_frames.append(prediction_frame)
+                    metrics, confusion = compute_classification_metrics(
+                        prediction_frame,
+                        stage=stage_name,
+                        target=target,
+                        model=model_name,
+                        feature_set=selected["feature_set"],
+                        evaluation_mode=evaluation_mode,
+                    )
+                    metrics_rows.extend(metrics)
+                    confusion_rows.extend(confusion)
+                    grouped_returns, grouped_segments = compute_return_diagnostics(
+                        prediction_frame,
+                        stage=stage_name,
+                        target=target,
+                        model=model_name,
+                        feature_set=selected["feature_set"],
+                        tau=tau,
+                    )
+                    return_rows.extend(grouped_returns)
+                    segment_rows.extend(grouped_segments)
+
+        for ablation_feature_set_name in ablation_feature_set_names:
+            if ablation_feature_set_name == selected["feature_set"]:
+                continue
+            ablation_columns = feature_sets[ablation_feature_set_name]
+            ablation_work = _prepare_target_frame(frame, feature_columns=ablation_columns, target=target)
+            ablation_train_frame = ablation_work.loc[ablation_work["split"] == "train"].reset_index(drop=True)
+            ablation_validation_frame = ablation_work.loc[ablation_work["split"] == "validation"].reset_index(drop=True)
+            ablation_train_validation_frame = ablation_work.loc[
+                ablation_work["split"].isin(["train", "validation"])
+            ].reset_index(drop=True)
+            ablation_test_frame = ablation_work.loc[ablation_work["split"] == "test"].reset_index(drop=True)
+
+            ablation_X_train = ablation_train_frame[ablation_columns].to_numpy(dtype=np.float32)
+            ablation_y_train = ablation_train_frame["y_true"].to_numpy(dtype=np.int64)
+            ablation_X_validation = ablation_validation_frame[ablation_columns].to_numpy(dtype=np.float32)
+            ablation_X_test = ablation_test_frame[ablation_columns].to_numpy(dtype=np.float32)
+            ablation_X_train_validation = ablation_train_validation_frame[ablation_columns].to_numpy(
+                dtype=np.float32
+            )
+            ablation_y_train_validation = ablation_train_validation_frame["y_true"].to_numpy(dtype=np.int64)
+
+            for stage_name, reference_X, reference_y, query_frame, query_X, evaluation_mode in (
+                (
+                    "validation",
+                    ablation_X_train,
+                    ablation_y_train,
+                    ablation_validation_frame,
+                    ablation_X_validation,
+                    "static_train_only",
+                ),
+                (
+                    "test_primary",
+                    ablation_X_train_validation,
+                    ablation_y_train_validation,
+                    ablation_test_frame,
+                    ablation_X_test,
+                    "static_train_plus_validation",
+                ),
+                (
+                    "test_train_only",
+                    ablation_X_train,
+                    ablation_y_train,
+                    ablation_test_frame,
+                    ablation_X_test,
+                    "static_train_only",
+                ),
+            ):
+                y_pred_ablation, score_ablation = _static_distance_predictions(
+                    reference_X,
+                    reference_y,
+                    query_X,
+                    k=selected["k"],
+                    vote_threshold=selected["vote_threshold"],
+                    candidate_spacing=selected["candidate_spacing"],
+                    mode="lorentzian",
+                    query_batch_size=query_batch_size,
+                    reference_chunk_size=reference_chunk_size,
+                )
+                prediction_frame = _prediction_frame(
+                    query_frame,
+                    stage=stage_name,
+                    target=target,
+                    model="lorentzian_knn_ablation",
+                    feature_set=ablation_feature_set_name,
+                    evaluation_mode=evaluation_mode,
+                    y_pred=y_pred_ablation,
+                    score=score_ablation,
+                    candidate_spacing=selected["candidate_spacing"],
+                    k=selected["k"],
+                    vote_threshold=selected["vote_threshold"],
+                )
+                prediction_frames.append(prediction_frame)
+                metrics, confusion = compute_classification_metrics(
+                    prediction_frame,
+                    stage=stage_name,
+                    target=target,
+                    model="lorentzian_knn_ablation",
+                    feature_set=ablation_feature_set_name,
+                    evaluation_mode=evaluation_mode,
+                )
+                metrics_rows.extend(metrics)
+                confusion_rows.extend(confusion)
+                grouped_returns, grouped_segments = compute_return_diagnostics(
+                    prediction_frame,
+                    stage=stage_name,
+                    target=target,
+                    model="lorentzian_knn_ablation",
+                    feature_set=ablation_feature_set_name,
+                    tau=tau,
+                )
+                return_rows.extend(grouped_returns)
+                segment_rows.extend(grouped_segments)
+
+    metrics_frame = _metrics_to_frame(metrics_rows)
+    metrics_frame = _append_generalization_gap_metrics(metrics_frame)
+    predictions_frame = pd.concat(prediction_frames, ignore_index=True) if prediction_frames else pd.DataFrame()
+    confusion_frame = pd.DataFrame.from_records(confusion_rows)
+    return_diagnostics_frame = pd.DataFrame.from_records(return_rows)
+    segment_diagnostics_frame = pd.DataFrame.from_records(segment_rows)
+
+    run_config = {
+        "run_id": run_id,
+        "dataset_root": str(dataset_root),
+        "output_root": str(output_root),
+        "smoke": smoke,
+        "smoke_days_per_split": smoke_days_per_split,
+        "train_eval_rows": train_eval_rows,
+        "query_batch_size": query_batch_size,
+        "reference_chunk_size": reference_chunk_size,
+        "tuning_feature_set": tuning_feature_set_name,
+        "ablation_feature_sets": ablation_feature_set_names,
+        "k_grid": k_grid,
+        "vote_threshold_grid": vote_threshold_grid,
+        "candidate_spacing_grid": candidate_spacing_grid,
+        "default_model_feature_columns": int(len(bundle.manifest["default_model_feature_columns"])),
+    }
+
+    _write_json_file(run_root / FREEZE_REPORT_FILENAME, freeze_report)
+    _write_json_file(run_root / RUN_CONFIG_FILENAME, run_config)
+    validation_grid.to_csv(run_root / VALIDATION_GRID_FILENAME, index=False)
+    _write_json_file(run_root / SELECTED_MODELS_FILENAME, selected_models)
+    metrics_frame.to_csv(run_root / METRICS_FILENAME, index=False)
+    confusion_frame.to_csv(run_root / CONFUSION_MATRIX_FILENAME, index=False)
+    predictions_frame.to_csv(run_root / PREDICTIONS_FILENAME, index=False)
+    return_diagnostics_frame.to_csv(run_root / RETURN_DIAGNOSTICS_FILENAME, index=False)
+    segment_diagnostics_frame.to_csv(run_root / SEGMENT_DIAGNOSTICS_FILENAME, index=False)
+    _write_stage_sliced_artifacts(run_root, metrics_frame, predictions_frame, confusion_frame)
+
+    call_columns = feature_sets[selected_models["call"]["feature_set"]]
+    put_columns = feature_sets[selected_models["put"]["feature_set"]]
+    call_reference = _prepare_target_frame(frame, feature_columns=call_columns, target="call")
+    call_reference = call_reference.loc[call_reference["split"].isin(["train", "validation"])].reset_index(drop=True)
+    put_reference = _prepare_target_frame(frame, feature_columns=put_columns, target="put")
+    put_reference = put_reference.loc[put_reference["split"].isin(["train", "validation"])].reset_index(drop=True)
+    _dump_model_artifact(
+        run_root / MODEL_CALL_FILENAME,
+        _model_artifact(
+            selected_config=selected_models["call"],
+            feature_columns=call_columns,
+            reference_frame=call_reference,
+        ),
+    )
+    _dump_model_artifact(
+        run_root / MODEL_PUT_FILENAME,
+        _model_artifact(
+            selected_config=selected_models["put"],
+            feature_columns=put_columns,
+            reference_frame=put_reference,
+        ),
+    )
+
+    summary_markdown = _run_summary_markdown(
+        run_id=run_id,
+        freeze_report=freeze_report,
+        selected_models=selected_models,
+        metrics_frame=metrics_frame,
+    )
+    (run_root / RUN_SUMMARY_FILENAME).write_text(summary_markdown, encoding="utf-8")
+
+    verification_report = _verify_training_run(run_root)
+    if verification_report["issues"]:
+        raise RuntimeError(f"Training run verification failed: {verification_report['summary']}")
+
+    return {
+        "run_root": run_root,
+        "freeze_report": freeze_report,
+        "run_config": run_config,
+        "selected_models": selected_models,
+        "verification_report": verification_report,
+        "metrics": metrics_frame,
+    }
+
+
+def verify_training_run(run_root: Path) -> dict[str, Any]:
+    return _verify_training_run(run_root)

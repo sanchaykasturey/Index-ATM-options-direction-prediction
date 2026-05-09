@@ -57,6 +57,7 @@ coverage.xml
 cover/
 
 #Data
+data/processed/atm-options-lorentzian-v1/
 *.csv
 *.json
 *.xml
