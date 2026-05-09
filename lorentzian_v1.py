@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from feature_dataset import (
+    BUILD_SUMMARY_FILENAME,
     CANONICAL_FEATURE_DATASET_ROOT,
     FEATURE_MANIFEST_FILENAME,
     FEATURES_FILENAME,
@@ -179,6 +180,26 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _sha256_json_payload(payload: Any) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _root_artifact_hashes(dataset_root: Path) -> dict[str, str]:
+    artifact_names = [
+        FEATURE_MANIFEST_FILENAME,
+        LABEL_THRESHOLDS_FILENAME,
+        VERIFICATION_REPORT_FILENAME,
+        BUILD_SUMMARY_FILENAME,
+    ]
+    hashes: dict[str, str] = {}
+    for artifact_name in artifact_names:
+        path = dataset_root / artifact_name
+        if path.exists():
+            hashes[artifact_name] = _sha256_file(path)
+    return hashes
+
+
 def _git_info(cwd: Path) -> dict[str, Any]:
     try:
         commit = subprocess.run(
@@ -289,8 +310,12 @@ def freeze_v1_dataset(
         "label_thresholds": bundle.thresholds,
         "verification_summary": verification_report["summary"],
         "manifest_sha256": _sha256_file(dataset_root / FEATURE_MANIFEST_FILENAME),
+        "default_model_feature_columns_sha256": _sha256_json_payload(
+            bundle.manifest["default_model_feature_columns"]
+        ),
         "thresholds_sha256": _sha256_file(dataset_root / LABEL_THRESHOLDS_FILENAME),
         "verification_sha256": _sha256_file(dataset_root / VERIFICATION_REPORT_FILENAME),
+        "root_artifact_hashes": _root_artifact_hashes(dataset_root),
         "day_hashes": {
             day_dir.name: _sha256_file(day_dir / FEATURES_FILENAME)
             for day_dir in day_dirs
@@ -970,6 +995,79 @@ def _prepare_target_frame(
     return work
 
 
+def _build_validation_grid_for_target(
+    frame: pd.DataFrame,
+    *,
+    feature_columns: list[str],
+    target: str,
+    feature_set_name: str,
+    k_grid: list[int],
+    vote_threshold_grid: list[int],
+    candidate_spacing_grid: list[int],
+    query_batch_size: int,
+    reference_chunk_size: int,
+) -> pd.DataFrame:
+    target_work = _prepare_target_frame(frame, feature_columns=feature_columns, target=target)
+    train_mask = target_work["split"] == "train"
+    validation_mask = target_work["split"] == "validation"
+    X_train = target_work.loc[train_mask, feature_columns].to_numpy(dtype=np.float32)
+    y_train = target_work.loc[train_mask, "y_true"].astype(int).to_numpy()
+    X_validation = target_work.loc[validation_mask, feature_columns].to_numpy(dtype=np.float32)
+    y_validation = target_work.loc[validation_mask, "y_true"].astype(int).to_numpy()
+
+    if X_train.shape[0] == 0 or X_validation.shape[0] == 0:
+        raise ValueError(f"Training and validation rows are required for target {target} model selection")
+
+    validation_grid_rows: list[dict[str, Any]] = []
+    for candidate_spacing in candidate_spacing_grid:
+        candidate_indices = np.arange(X_train.shape[0], dtype=np.int64)[::candidate_spacing]
+        top_indices, _ = _batched_topk_neighbors(
+            X_validation,
+            X_train[candidate_indices],
+            candidate_indices,
+            max_k=max(k_grid),
+            mode="lorentzian",
+            query_batch_size=query_batch_size,
+            reference_chunk_size=reference_chunk_size,
+        )
+        neighbor_labels = y_train[top_indices]
+        for k in k_grid:
+            for vote_threshold in vote_threshold_grid:
+                y_pred, _ = _vote_from_neighbor_labels(
+                    neighbor_labels,
+                    k=k,
+                    vote_threshold=vote_threshold,
+                )
+                covered = ~np.isnan(y_pred)
+                if not covered.any():
+                    macro_f1 = float("nan")
+                    balanced_accuracy = float("nan")
+                else:
+                    macro_f1 = _metric_value(
+                        "macro_f1",
+                        y_validation[covered],
+                        y_pred[covered].astype(int),
+                    )
+                    balanced_accuracy = _metric_value(
+                        "balanced_accuracy",
+                        y_validation[covered],
+                        y_pred[covered].astype(int),
+                    )
+                validation_grid_rows.append(
+                    {
+                        "target": target,
+                        "feature_set": feature_set_name,
+                        "distance_mode": "lorentzian",
+                        "candidate_spacing": candidate_spacing,
+                        "k": k,
+                        "vote_threshold": vote_threshold,
+                        "macro_f1": macro_f1,
+                        "balanced_accuracy": balanced_accuracy,
+                    }
+                )
+    return pd.DataFrame.from_records(validation_grid_rows)
+
+
 def _select_best_validation_config(grid: pd.DataFrame, target: str) -> dict[str, Any]:
     target_rows = grid.loc[grid["target"] == target].copy()
     if target_rows.empty:
@@ -1191,7 +1289,10 @@ def _verify_training_run(run_root: Path) -> dict[str, Any]:
     metrics_frame = pd.DataFrame()
     predictions_frame = pd.DataFrame()
     validation_grid = pd.DataFrame()
+    freeze_report: dict[str, Any] | None = None
     selected_models: dict[str, Any] | None = None
+    if (run_root / FREEZE_REPORT_FILENAME).exists():
+        freeze_report = _read_json_file(run_root / FREEZE_REPORT_FILENAME)
     if (run_root / VALIDATION_GRID_FILENAME).exists():
         validation_grid = pd.read_csv(run_root / VALIDATION_GRID_FILENAME)
     if (run_root / SELECTED_MODELS_FILENAME).exists():
@@ -1230,6 +1331,21 @@ def _verify_training_run(run_root: Path) -> dict[str, Any]:
             issues.append(
                 f"validation_grid.csv should tune only full_v1_default, found {sorted(feature_sets)}"
             )
+
+    if freeze_report is not None:
+        if "default_model_feature_columns_sha256" not in freeze_report:
+            issues.append("freeze_report.json missing default_model_feature_columns_sha256")
+        root_hashes = freeze_report.get("root_artifact_hashes")
+        if not isinstance(root_hashes, dict):
+            issues.append("freeze_report.json missing root_artifact_hashes")
+        else:
+            for artifact_name in (
+                FEATURE_MANIFEST_FILENAME,
+                LABEL_THRESHOLDS_FILENAME,
+                VERIFICATION_REPORT_FILENAME,
+            ):
+                if artifact_name not in root_hashes:
+                    issues.append(f"freeze_report.json missing root artifact hash for {artifact_name}")
 
     if selected_models is not None:
         for target in ("call", "put"):
@@ -1300,74 +1416,24 @@ def train_lorentzian_suite(
     candidate_spacing_grid = [1, 4] if smoke else [1, 2, 4]
     ablation_feature_set_names = ["local_calendar", "full_v1_default"] if smoke else list(feature_sets.keys())
 
-    validation_grid_rows: list[dict[str, Any]] = []
     feature_columns = feature_sets[tuning_feature_set_name]
-    work = _prepare_target_frame(frame, feature_columns=feature_columns, target="call")
-    train_mask = work["split"] == "train"
-    validation_mask = work["split"] == "validation"
-    X_train = work.loc[train_mask, feature_columns].to_numpy(dtype=np.float32)
-    X_validation = work.loc[validation_mask, feature_columns].to_numpy(dtype=np.float32)
-
-    if X_train.shape[0] == 0 or X_validation.shape[0] == 0:
-        raise ValueError("Training and validation rows are required for model selection")
-
-    neighbor_cache: dict[tuple[str, int], np.ndarray] = {}
-    for candidate_spacing in candidate_spacing_grid:
-        candidate_indices = np.arange(X_train.shape[0], dtype=np.int64)[::candidate_spacing]
-        for distance_mode in ("lorentzian",):
-            top_indices, _ = _batched_topk_neighbors(
-                X_validation,
-                X_train[candidate_indices],
-                candidate_indices,
-                max_k=max(k_grid),
-                mode=distance_mode,
+    validation_grid = pd.concat(
+        [
+            _build_validation_grid_for_target(
+                frame,
+                feature_columns=feature_columns,
+                target=target,
+                feature_set_name=tuning_feature_set_name,
+                k_grid=k_grid,
+                vote_threshold_grid=vote_threshold_grid,
+                candidate_spacing_grid=candidate_spacing_grid,
                 query_batch_size=query_batch_size,
                 reference_chunk_size=reference_chunk_size,
             )
-            neighbor_cache[(distance_mode, candidate_spacing)] = top_indices
-
-    for target in ("call", "put"):
-        target_work = _prepare_target_frame(frame, feature_columns=feature_columns, target=target)
-        y_train = target_work.loc[target_work["split"] == "train", "y_true"].astype(int).to_numpy()
-        y_validation = target_work.loc[target_work["split"] == "validation", "y_true"].astype(int).to_numpy()
-        for candidate_spacing in candidate_spacing_grid:
-            neighbor_labels = y_train[neighbor_cache[("lorentzian", candidate_spacing)]]
-            for k in k_grid:
-                for vote_threshold in vote_threshold_grid:
-                    y_pred, _ = _vote_from_neighbor_labels(
-                        neighbor_labels,
-                        k=k,
-                        vote_threshold=vote_threshold,
-                    )
-                    covered = ~np.isnan(y_pred)
-                    if not covered.any():
-                        macro_f1 = float("nan")
-                        balanced_accuracy = float("nan")
-                    else:
-                        macro_f1 = _metric_value(
-                            "macro_f1",
-                            y_validation[covered],
-                            y_pred[covered].astype(int),
-                        )
-                        balanced_accuracy = _metric_value(
-                            "balanced_accuracy",
-                            y_validation[covered],
-                            y_pred[covered].astype(int),
-                        )
-                    validation_grid_rows.append(
-                        {
-                            "target": target,
-                            "feature_set": tuning_feature_set_name,
-                            "distance_mode": "lorentzian",
-                            "candidate_spacing": candidate_spacing,
-                            "k": k,
-                            "vote_threshold": vote_threshold,
-                            "macro_f1": macro_f1,
-                            "balanced_accuracy": balanced_accuracy,
-                        }
-                    )
-
-    validation_grid = pd.DataFrame.from_records(validation_grid_rows)
+            for target in ("call", "put")
+        ],
+        ignore_index=True,
+    )
     selected_models = {
         target: _select_best_validation_config(validation_grid, target)
         for target in ("call", "put")

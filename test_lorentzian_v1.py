@@ -20,7 +20,9 @@ from lorentzian_v1 import (
     train_lorentzian_suite,
     validate_feature_columns,
     verify_training_run,
+    _build_validation_grid_for_target,
     _prepare_target_frame,
+    _select_best_validation_config,
     _static_distance_predictions,
     _walkforward_distance_predictions,
 )
@@ -233,6 +235,75 @@ class LorentzianV1UnitTests(unittest.TestCase):
         )
         self.assertEqual(int(pred_a[0]), int(pred_b[0]))
 
+    def test_validation_grid_is_target_specific_when_label_rows_differ(self) -> None:
+        frame = pd.DataFrame(
+            {
+                "DateTime": [
+                    "2024-01-01 09:30",
+                    "2024-01-01 09:31",
+                    "2024-01-01 09:32",
+                    "2024-01-02 09:30",
+                ],
+                "trade_date": [
+                    "2024-01-01",
+                    "2024-01-01",
+                    "2024-01-01",
+                    "2024-01-02",
+                ],
+                "minute_index": [0, 1, 2, 0],
+                "split": ["train", "train", "train", "validation"],
+                "dte_numeric": [1, 1, 1, 0],
+                "weekday_numeric": [1, 1, 1, 2],
+                "call_next_ret": [-0.02, 0.02, -0.01, 0.03],
+                "put_next_ret": [-0.02, 0.02, -0.01, 0.03],
+                "call_label": [-1.0, 1.0, -1.0, 1.0],
+                "put_label": [-1.0, np.nan, -1.0, 1.0],
+                "z_feature": [0.0, 1.0, 100.0, 1.1],
+            }
+        )
+
+        call_grid = _build_validation_grid_for_target(
+            frame,
+            feature_columns=["z_feature"],
+            target="call",
+            feature_set_name="full_v1_default",
+            k_grid=[1],
+            vote_threshold_grid=[0],
+            candidate_spacing_grid=[1],
+            query_batch_size=1,
+            reference_chunk_size=2,
+        )
+        put_grid = _build_validation_grid_for_target(
+            frame,
+            feature_columns=["z_feature"],
+            target="put",
+            feature_set_name="full_v1_default",
+            k_grid=[1],
+            vote_threshold_grid=[0],
+            candidate_spacing_grid=[1],
+            query_batch_size=1,
+            reference_chunk_size=2,
+        )
+
+        self.assertGreater(float(call_grid["macro_f1"].iloc[0]), float(put_grid["macro_f1"].iloc[0]))
+
+    def test_select_best_validation_config_uses_deterministic_tiebreakers(self) -> None:
+        grid = pd.DataFrame(
+            {
+                "target": ["call", "call", "call"],
+                "feature_set": ["full_v1_default"] * 3,
+                "distance_mode": ["lorentzian"] * 3,
+                "candidate_spacing": [4, 2, 1],
+                "k": [16, 8, 32],
+                "vote_threshold": [0, 1, 0],
+                "macro_f1": [0.4, 0.4, 0.39],
+                "balanced_accuracy": [0.5, 0.5, 0.8],
+            }
+        )
+        selected = _select_best_validation_config(grid, "call")
+        self.assertEqual(selected["k"], 8)
+        self.assertEqual(selected["candidate_spacing"], 2)
+
 
 class LorentzianV1IntegrationTests(unittest.TestCase):
 
@@ -242,6 +313,12 @@ class LorentzianV1IntegrationTests(unittest.TestCase):
         self.assertEqual(report["summary"]["rows"], 488 * 301)
         self.assertIn("tau_call", report["label_thresholds"])
         self.assertIn("tau_put", report["label_thresholds"])
+        self.assertIn("default_model_feature_columns_sha256", report)
+        self.assertEqual(len(report["default_model_feature_columns_sha256"]), 64)
+        self.assertIn("root_artifact_hashes", report)
+        self.assertIn("_feature_manifest.json", report["root_artifact_hashes"])
+        self.assertIn("_label_thresholds.json", report["root_artifact_hashes"])
+        self.assertIn("_verification_report.json", report["root_artifact_hashes"])
 
     def test_train_suite_smoke_run_and_verify(self) -> None:
         output_root = Path(".test_tmp_lorentzian_v1").resolve()
