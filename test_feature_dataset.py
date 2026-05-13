@@ -378,6 +378,18 @@ class FeatureDatasetIntegrationTests(unittest.TestCase):
             first_frame = pd.read_csv(first_day, nrows=1)
             self.assertIn("trade_date", first_frame.columns)
             self.assertEqual(first_frame.loc[0, "trade_date"], "2024-03-26")
+
+            second_day = output_root / "2024-03-27" / FEATURES_FILENAME
+            second_frame = pd.read_csv(second_day)
+            second_frame.loc[0, "idx_minus_call_bb9_pos"] += 1.0
+            second_frame.to_csv(second_day, index=False)
+            corrupted_report = verify_feature_dataset(output_root=output_root)
+            self.assertTrue(
+                any(
+                    issue == "cross_exactness_fail: idx_minus_call_bb9_pos on 2024-03-27"
+                    for issue in corrupted_report["issues"]
+                )
+            )
         finally:
             shutil.rmtree(output_root, ignore_errors=True)
 

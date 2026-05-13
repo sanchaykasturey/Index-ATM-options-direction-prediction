@@ -883,7 +883,8 @@ def verify_feature_dataset(output_root: Path) -> dict:
         if manifest:
             for col in manifest["default_model_feature_columns"]:
                 if col in df.columns:
-                    if not np.isfinite(df[col]).all():
+                    values = pd.to_numeric(df[col], errors="coerce")
+                    if not np.isfinite(values).all():
                         issues.append(f"{day_dir.name}: {col} has non-finite values")
                 else:
                     issues.append(f"{day_dir.name}: missing default model column {col}")
@@ -925,18 +926,15 @@ def verify_feature_dataset(output_root: Path) -> dict:
             if (df[col] < 0).any() or (df[col] > 1).any():
                 issues.append(f"{day_dir.name}: {col} outside [0,1]")
 
-    # Cross-feature exactness check (sample a few days)
-    if day_dirs:
-        sample = pd.read_csv(day_dirs[0] / FEATURES_FILENAME, dtype={"DateTime": "string"})
         for a, b, p in CROSS_PAIRS:
             for name in CROSS_RELATION_NAMES:
                 cross_col = f"{p}_{name}"
                 a_col = f"{a}_{name}"
                 b_col = f"{b}_{name}"
-                if a_col in sample.columns and b_col in sample.columns and cross_col in sample.columns:
-                    expected = sample[a_col] - sample[b_col]
-                    if not np.allclose(sample[cross_col], expected, equal_nan=True):
-                        issues.append(f"cross_exactness_fail: {cross_col} on {day_dirs[0].name}")
+                if a_col in df.columns and b_col in df.columns and cross_col in df.columns:
+                    expected = df[a_col] - df[b_col]
+                    if not np.allclose(df[cross_col], expected, equal_nan=True):
+                        issues.append(f"cross_exactness_fail: {cross_col} on {day_dir.name}")
 
     # Tau verification
     if thresholds and frames:

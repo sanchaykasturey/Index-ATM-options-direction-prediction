@@ -1,0 +1,70 @@
+V1 Lorentzian Training Pipeline Instructions
+
+Working directory:
+D:\Academics\WQU\CapstoneProject\git-codebase\atm-options-predictions\Index-ATM-options-direction-prediction
+
+Environment:
+1. Open PowerShell in the repo root.
+2. Use the project virtual environment at:
+   .\.venv\Scripts\python.exe
+
+Recommended pre-flight verification:
+1. .\.venv\Scripts\python.exe -m unittest -q
+2. .\.venv\Scripts\python.exe verify_indicator_dataset.py
+3. .\.venv\Scripts\python.exe verify_feature_dataset.py
+4. .\.venv\Scripts\python.exe freeze_v1_dataset.py
+
+Quick smoke run:
+1. .\.venv\Scripts\python.exe train_lorentzian_v1.py --smoke --run-id smoke-check --max-workers 4
+2. .\.venv\Scripts\python.exe verify_lorentzian_v1.py data\processed\atm-options-lorentzian-v1\smoke-check
+
+Full V1 run:
+1. .\.venv\Scripts\python.exe train_lorentzian_v1.py --full --run-id v1-initial-full --max-workers 8
+
+Notes for the full run:
+- The run is exact kNN evaluation and can take a long time.
+- Keep the terminal open until the command finishes.
+- If you need to tune throughput, the main runtime knobs are:
+  --max-workers
+  --query-batch-size
+  --reference-chunk-size
+- The current default query batch size is 32.
+- The current recommended full-run worker count on this machine is 8.
+
+Full-run verification:
+1. .\.venv\Scripts\python.exe verify_lorentzian_v1.py data\processed\atm-options-lorentzian-v1\v1-initial-full
+
+Expected output location:
+data\processed\atm-options-lorentzian-v1\<run_id>\
+
+Important artifacts to inspect:
+- freeze_report.json
+- run_config.json
+- validation_grid.csv
+- selected_models.json
+- metrics.csv
+- metrics_train.csv
+- metrics_validation.csv
+- metrics_test.csv
+- predictions.csv
+- predictions_validation.csv
+- predictions_test_primary.csv
+- predictions_test_train_only.csv
+- model_call.joblib
+- model_put.joblib
+- training_verification_report.json
+- run_summary.md
+
+If the full run is interrupted:
+1. Delete the incomplete run folder under:
+   data\processed\atm-options-lorentzian-v1\<run_id>\
+2. Re-run the full command with a new run id.
+
+Canonical readiness sequence:
+1. Repo tests pass.
+2. Indicator dataset verification passes.
+3. Feature dataset verification passes.
+4. Freeze step passes.
+5. Smoke training run passes.
+6. Full training run completes.
+7. Full training verification passes.

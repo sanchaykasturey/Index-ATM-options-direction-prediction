@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import os
 import hashlib
 import json
 import math
 import pickle
 import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +46,8 @@ METRICS_TEST_FILENAME = "metrics_test.csv"
 PREDICTIONS_TRAIN_FILENAME = "predictions_train.csv"
 PREDICTIONS_VALIDATION_FILENAME = "predictions_validation.csv"
 PREDICTIONS_TEST_PRIMARY_FILENAME = "predictions_test_primary.csv"
+
+_WALKFORWARD_PROGRESS_LOCK = threading.Lock()
 PREDICTIONS_TEST_TRAIN_ONLY_FILENAME = "predictions_test_train_only.csv"
 CONFUSION_MATRICES_DIRNAME = "confusion_matrices"
 
@@ -134,6 +140,25 @@ class DatasetBundle:
     manifest: dict[str, Any]
     thresholds: dict[str, Any]
     verification_report: dict[str, Any]
+
+
+def _resolve_max_workers(max_workers: int | None) -> int:
+    if max_workers is None:
+        return 1
+    if max_workers <= 0:
+        raise ValueError("max_workers must be positive")
+    return int(max_workers)
+
+
+def _default_training_workers(*, smoke: bool) -> int:
+    if smoke:
+        return 1
+    return max(1, min(8, os.cpu_count() or 1))
+
+
+def _train_log(msg: str, quiet: bool) -> None:
+    if not quiet:
+        print(f"[train] {msg}")
 
 
 def _read_json_file(path: Path) -> dict[str, Any]:
@@ -467,7 +492,7 @@ def fit_logistic_regression_baseline(X: np.ndarray, y: np.ndarray) -> dict[str, 
         from sklearn.linear_model import LogisticRegression  # type: ignore
 
         model = LogisticRegression(
-            max_iter=500,
+            max_iter=2000,
             multi_class="multinomial",
             solver="lbfgs",
             random_state=42,
@@ -519,15 +544,25 @@ def _update_topk(
 ) -> tuple[np.ndarray, np.ndarray]:
     combined_distances = np.concatenate([best_distances, new_distances], axis=1)
     combined_indices = np.concatenate([best_indices, new_indices], axis=1)
+    kth_distances = np.partition(combined_distances, kth=max_k - 1, axis=1)[:, max_k - 1]
     keep = np.argpartition(combined_distances, kth=max_k - 1, axis=1)[:, :max_k]
-    row_index = np.arange(combined_distances.shape[0])[:, np.newaxis]
-    updated_distances = combined_distances[row_index, keep]
-    updated_indices = combined_indices[row_index, keep]
-    order = np.argsort(updated_distances, axis=1)
-    return (
-        updated_distances[row_index, order],
-        updated_indices[row_index, order],
-    )
+    updated_distances = np.empty((combined_distances.shape[0], max_k), dtype=combined_distances.dtype)
+    updated_indices = np.empty((combined_indices.shape[0], max_k), dtype=combined_indices.dtype)
+    for row in range(combined_distances.shape[0]):
+        if int((combined_distances[row] <= kth_distances[row]).sum()) == max_k:
+            candidate_positions = keep[row]
+        else:
+            candidate_positions = np.flatnonzero(combined_distances[row] <= kth_distances[row])
+        order = np.lexsort(
+            (
+                combined_indices[row, candidate_positions],
+                combined_distances[row, candidate_positions],
+            )
+        )[:max_k]
+        selected_positions = candidate_positions[order]
+        updated_distances[row] = combined_distances[row, selected_positions]
+        updated_indices[row] = combined_indices[row, selected_positions]
+    return updated_distances, updated_indices
 
 
 def _batched_topk_neighbors(
@@ -539,18 +574,25 @@ def _batched_topk_neighbors(
     mode: str,
     query_batch_size: int,
     reference_chunk_size: int,
+    max_workers: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
     if reference_matrix.shape[0] == 0:
         empty_indices = np.full((query_matrix.shape[0], 0), -1, dtype=np.int64)
         empty_distances = np.full((query_matrix.shape[0], 0), np.nan, dtype=np.float64)
         return empty_indices, empty_distances
 
+    max_workers = _resolve_max_workers(max_workers)
     all_indices = np.full((query_matrix.shape[0], max_k), -1, dtype=np.int64)
     all_distances = np.full((query_matrix.shape[0], max_k), np.inf, dtype=np.float64)
     effective_k = min(max_k, reference_matrix.shape[0])
 
-    for query_start in range(0, query_matrix.shape[0], query_batch_size):
-        query_end = min(query_start + query_batch_size, query_matrix.shape[0])
+    query_ranges = [
+        (query_start, min(query_start + query_batch_size, query_matrix.shape[0]))
+        for query_start in range(0, query_matrix.shape[0], query_batch_size)
+    ]
+
+    def process_query_range(query_range: tuple[int, int]) -> tuple[int, int, np.ndarray, np.ndarray]:
+        query_start, query_end = query_range
         query_chunk = query_matrix[query_start:query_end]
         best_distances = np.full((query_chunk.shape[0], effective_k), np.inf, dtype=np.float64)
         best_indices = np.full((query_chunk.shape[0], effective_k), -1, dtype=np.int64)
@@ -571,6 +613,16 @@ def _batched_topk_neighbors(
                 effective_k,
             )
 
+        return query_start, query_end, best_indices, best_distances
+
+    if max_workers == 1 or len(query_ranges) <= 1:
+        results_iter = map(process_query_range, query_ranges)
+    else:
+        worker_count = min(max_workers, len(query_ranges))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            results_iter = list(executor.map(process_query_range, query_ranges))
+
+    for query_start, query_end, best_indices, best_distances in results_iter:
         all_indices[query_start:query_end, :effective_k] = best_indices
         all_distances[query_start:query_end, :effective_k] = best_distances
 
@@ -605,6 +657,7 @@ def _static_distance_predictions(
     mode: str,
     query_batch_size: int,
     reference_chunk_size: int,
+    max_workers: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
     if candidate_spacing <= 0:
         raise ValueError("candidate_spacing must be positive")
@@ -618,6 +671,7 @@ def _static_distance_predictions(
         mode=mode,
         query_batch_size=query_batch_size,
         reference_chunk_size=reference_chunk_size,
+        max_workers=max_workers,
     )
     if top_indices.shape[1] == 0:
         return (
@@ -628,7 +682,7 @@ def _static_distance_predictions(
     return _vote_from_neighbor_labels(neighbor_labels, k=k, vote_threshold=vote_threshold)
 
 
-def _walkforward_distance_predictions(
+def _walkforward_distance_predictions_serial(
     X: np.ndarray,
     y: np.ndarray,
     *,
@@ -638,10 +692,16 @@ def _walkforward_distance_predictions(
     candidate_spacing: int,
     mode: str,
     reference_chunk_size: int,
+    quiet: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     predictions = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
     scores = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
+    total = eval_positions.shape[0]
+    report_every = max(1, total // 10)
     for offset, position in enumerate(eval_positions):
+        if not quiet and offset > 0 and offset % report_every == 0:
+            with _WALKFORWARD_PROGRESS_LOCK:
+                print(f"[train]    walkforward {offset}/{total} positions...", flush=True)
         candidate_positions = np.arange(position, dtype=np.int64)[::candidate_spacing]
         if candidate_positions.size == 0:
             continue
@@ -655,6 +715,7 @@ def _walkforward_distance_predictions(
             mode=mode,
             query_batch_size=1,
             reference_chunk_size=reference_chunk_size,
+            max_workers=1,
         )
         neighbor_labels = y[top_indices]
         prediction, score = _vote_from_neighbor_labels(
@@ -664,6 +725,60 @@ def _walkforward_distance_predictions(
         )
         predictions[offset] = prediction[0]
         scores[offset] = score[0]
+    return predictions, scores
+
+
+def _walkforward_distance_predictions(
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    eval_positions: np.ndarray,
+    k: int,
+    vote_threshold: int,
+    candidate_spacing: int,
+    mode: str,
+    reference_chunk_size: int,
+    max_workers: int = 1,
+    quiet: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    max_workers = _resolve_max_workers(max_workers)
+    if max_workers == 1 or eval_positions.shape[0] <= 1:
+        return _walkforward_distance_predictions_serial(
+            X,
+            y,
+            eval_positions=eval_positions,
+            k=k,
+            vote_threshold=vote_threshold,
+            candidate_spacing=candidate_spacing,
+            mode=mode,
+            reference_chunk_size=reference_chunk_size,
+            quiet=quiet,
+        )
+
+    chunks = [
+        chunk
+        for chunk in np.array_split(eval_positions, min(max_workers, eval_positions.shape[0]))
+        if chunk.size > 0
+    ]
+
+    def process_chunk(chunk: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return _walkforward_distance_predictions_serial(
+            X,
+            y,
+            eval_positions=chunk,
+            k=k,
+            vote_threshold=vote_threshold,
+            candidate_spacing=candidate_spacing,
+            mode=mode,
+            reference_chunk_size=reference_chunk_size,
+            quiet=quiet,
+        )
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(chunks))) as executor:
+        results = list(executor.map(process_chunk, chunks))
+
+    predictions = np.concatenate([prediction for prediction, _ in results])
+    scores = np.concatenate([score for _, score in results])
     return predictions, scores
 
 
@@ -995,6 +1110,62 @@ def _prepare_target_frame(
     return work
 
 
+def _row_identity_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame[["DateTime", "trade_date", "minute_index", "split"]].reset_index(drop=True)
+
+
+def _same_row_identity(left: pd.DataFrame, right: pd.DataFrame) -> bool:
+    return _row_identity_frame(left).equals(_row_identity_frame(right))
+
+
+def _validation_grid_rows_from_neighbor_labels(
+    *,
+    neighbor_labels: np.ndarray,
+    y_validation: np.ndarray,
+    target: str,
+    feature_set_name: str,
+    candidate_spacing: int,
+    k_grid: list[int],
+    vote_threshold_grid: list[int],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for k in k_grid:
+        for vote_threshold in vote_threshold_grid:
+            y_pred, _ = _vote_from_neighbor_labels(
+                neighbor_labels,
+                k=k,
+                vote_threshold=vote_threshold,
+            )
+            covered = ~np.isnan(y_pred)
+            if not covered.any():
+                macro_f1 = float("nan")
+                balanced_accuracy = float("nan")
+            else:
+                macro_f1 = _metric_value(
+                    "macro_f1",
+                    y_validation[covered],
+                    y_pred[covered].astype(int),
+                )
+                balanced_accuracy = _metric_value(
+                    "balanced_accuracy",
+                    y_validation[covered],
+                    y_pred[covered].astype(int),
+                )
+            rows.append(
+                {
+                    "target": target,
+                    "feature_set": feature_set_name,
+                    "distance_mode": "lorentzian",
+                    "candidate_spacing": candidate_spacing,
+                    "k": k,
+                    "vote_threshold": vote_threshold,
+                    "macro_f1": macro_f1,
+                    "balanced_accuracy": balanced_accuracy,
+                }
+            )
+    return rows
+
+
 def _build_validation_grid_for_target(
     frame: pd.DataFrame,
     *,
@@ -1006,6 +1177,7 @@ def _build_validation_grid_for_target(
     candidate_spacing_grid: list[int],
     query_batch_size: int,
     reference_chunk_size: int,
+    max_workers: int = 1,
 ) -> pd.DataFrame:
     target_work = _prepare_target_frame(frame, feature_columns=feature_columns, target=target)
     train_mask = target_work["split"] == "train"
@@ -1029,42 +1201,111 @@ def _build_validation_grid_for_target(
             mode="lorentzian",
             query_batch_size=query_batch_size,
             reference_chunk_size=reference_chunk_size,
+            max_workers=max_workers,
         )
         neighbor_labels = y_train[top_indices]
-        for k in k_grid:
-            for vote_threshold in vote_threshold_grid:
-                y_pred, _ = _vote_from_neighbor_labels(
-                    neighbor_labels,
-                    k=k,
-                    vote_threshold=vote_threshold,
+        validation_grid_rows.extend(
+            _validation_grid_rows_from_neighbor_labels(
+                neighbor_labels=neighbor_labels,
+                y_validation=y_validation,
+                target=target,
+                feature_set_name=feature_set_name,
+                candidate_spacing=candidate_spacing,
+                k_grid=k_grid,
+                vote_threshold_grid=vote_threshold_grid,
+            )
+        )
+    return pd.DataFrame.from_records(validation_grid_rows)
+
+
+def _build_validation_grids_for_targets(
+    frame: pd.DataFrame,
+    *,
+    feature_columns: list[str],
+    targets: tuple[str, ...],
+    feature_set_name: str,
+    k_grid: list[int],
+    vote_threshold_grid: list[int],
+    candidate_spacing_grid: list[int],
+    query_batch_size: int,
+    reference_chunk_size: int,
+    max_workers: int = 1,
+    quiet: bool = False,
+) -> pd.DataFrame:
+    target_frames = {
+        target: _prepare_target_frame(frame, feature_columns=feature_columns, target=target)
+        for target in targets
+    }
+    split_frames = {
+        target: {
+            "train": target_frame.loc[target_frame["split"] == "train"].reset_index(drop=True),
+            "validation": target_frame.loc[target_frame["split"] == "validation"].reset_index(drop=True),
+        }
+        for target, target_frame in target_frames.items()
+    }
+    for target, frames_by_split in split_frames.items():
+        if frames_by_split["train"].empty or frames_by_split["validation"].empty:
+            raise ValueError(f"Training and validation rows are required for target {target} model selection")
+
+    reference_target = targets[0]
+    can_reuse_neighbors = all(
+        _same_row_identity(split_frames[reference_target]["train"], split_frames[target]["train"])
+        and _same_row_identity(split_frames[reference_target]["validation"], split_frames[target]["validation"])
+        for target in targets[1:]
+    )
+    if not can_reuse_neighbors:
+        return pd.concat(
+            [
+                _build_validation_grid_for_target(
+                    frame,
+                    feature_columns=feature_columns,
+                    target=target,
+                    feature_set_name=feature_set_name,
+                    k_grid=k_grid,
+                    vote_threshold_grid=vote_threshold_grid,
+                    candidate_spacing_grid=candidate_spacing_grid,
+                    query_batch_size=query_batch_size,
+                    reference_chunk_size=reference_chunk_size,
+                    max_workers=max_workers,
                 )
-                covered = ~np.isnan(y_pred)
-                if not covered.any():
-                    macro_f1 = float("nan")
-                    balanced_accuracy = float("nan")
-                else:
-                    macro_f1 = _metric_value(
-                        "macro_f1",
-                        y_validation[covered],
-                        y_pred[covered].astype(int),
-                    )
-                    balanced_accuracy = _metric_value(
-                        "balanced_accuracy",
-                        y_validation[covered],
-                        y_pred[covered].astype(int),
-                    )
-                validation_grid_rows.append(
-                    {
-                        "target": target,
-                        "feature_set": feature_set_name,
-                        "distance_mode": "lorentzian",
-                        "candidate_spacing": candidate_spacing,
-                        "k": k,
-                        "vote_threshold": vote_threshold,
-                        "macro_f1": macro_f1,
-                        "balanced_accuracy": balanced_accuracy,
-                    }
+                for target in targets
+            ],
+            ignore_index=True,
+        )
+
+    reference_train = split_frames[reference_target]["train"]
+    reference_validation = split_frames[reference_target]["validation"]
+    X_train = reference_train.loc[:, feature_columns].to_numpy(dtype=np.float32)
+    X_validation = reference_validation.loc[:, feature_columns].to_numpy(dtype=np.float32)
+
+    validation_grid_rows: list[dict[str, Any]] = []
+    for candidate_spacing in candidate_spacing_grid:
+        _train_log(f"  candidate_spacing={candidate_spacing} (max_k={max(k_grid)})", quiet)
+        candidate_indices = np.arange(X_train.shape[0], dtype=np.int64)[::candidate_spacing]
+        top_indices, _ = _batched_topk_neighbors(
+            X_validation,
+            X_train[candidate_indices],
+            candidate_indices,
+            max_k=max(k_grid),
+            mode="lorentzian",
+            query_batch_size=query_batch_size,
+            reference_chunk_size=reference_chunk_size,
+            max_workers=max_workers,
+        )
+        for target in targets:
+            y_train = split_frames[target]["train"]["y_true"].astype(int).to_numpy()
+            y_validation = split_frames[target]["validation"]["y_true"].astype(int).to_numpy()
+            validation_grid_rows.extend(
+                _validation_grid_rows_from_neighbor_labels(
+                    neighbor_labels=y_train[top_indices],
+                    y_validation=y_validation,
+                    target=target,
+                    feature_set_name=feature_set_name,
+                    candidate_spacing=candidate_spacing,
+                    k_grid=k_grid,
+                    vote_threshold_grid=vote_threshold_grid,
                 )
+            )
     return pd.DataFrame.from_records(validation_grid_rows)
 
 
@@ -1396,16 +1637,31 @@ def train_lorentzian_suite(
     smoke: bool = False,
     smoke_days_per_split: int = 5,
     train_eval_rows: int | None = None,
-    query_batch_size: int = 8,
+    query_batch_size: int = 32,
     reference_chunk_size: int = 512,
+    max_workers: int | None = None,
+    quiet: bool = False,
 ) -> dict[str, Any]:
+    t_total = time.perf_counter()
+    _train_log(f"starting smoke={smoke}", quiet)
+    t_freeze = time.perf_counter()
     freeze_report = freeze_v1_dataset(dataset_root, write_report=True)
+    _train_log(f"freeze done ({time.perf_counter() - t_freeze:.2f}s)", quiet)
+    _train_log("loading feature dataset...", quiet)
     bundle = load_feature_dataset(dataset_root)
     frame = bundle.frame.copy()
+    _train_log(f"loaded {len(frame)} rows", quiet)
     if smoke:
         frame = _smoke_subset(frame, smoke_days_per_split)
+        _train_log(f"smoke subset {len(frame)} rows", quiet)
 
+    resolved_max_workers = (
+        _default_training_workers(smoke=smoke)
+        if max_workers is None
+        else _resolve_max_workers(max_workers)
+    )
     run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    _train_log(f"run_id={run_id} workers={resolved_max_workers}", quiet)
     run_root = output_root / run_id
     run_root.mkdir(parents=True, exist_ok=True)
 
@@ -1417,27 +1673,33 @@ def train_lorentzian_suite(
     ablation_feature_set_names = ["local_calendar", "full_v1_default"] if smoke else list(feature_sets.keys())
 
     feature_columns = feature_sets[tuning_feature_set_name]
-    validation_grid = pd.concat(
-        [
-            _build_validation_grid_for_target(
-                frame,
-                feature_columns=feature_columns,
-                target=target,
-                feature_set_name=tuning_feature_set_name,
-                k_grid=k_grid,
-                vote_threshold_grid=vote_threshold_grid,
-                candidate_spacing_grid=candidate_spacing_grid,
-                query_batch_size=query_batch_size,
-                reference_chunk_size=reference_chunk_size,
-            )
-            for target in ("call", "put")
-        ],
-        ignore_index=True,
+    _train_log("building validation grids...", quiet)
+    t_grid = time.perf_counter()
+    validation_grid = _build_validation_grids_for_targets(
+        frame,
+        feature_columns=feature_columns,
+        targets=("call", "put"),
+        feature_set_name=tuning_feature_set_name,
+        k_grid=k_grid,
+        vote_threshold_grid=vote_threshold_grid,
+        candidate_spacing_grid=candidate_spacing_grid,
+        query_batch_size=query_batch_size,
+        reference_chunk_size=reference_chunk_size,
+        max_workers=resolved_max_workers,
+        quiet=quiet,
     )
+    _train_log(f"validation grid done ({time.perf_counter() - t_grid:.2f}s)", quiet)
     selected_models = {
         target: _select_best_validation_config(validation_grid, target)
         for target in ("call", "put")
     }
+    for target in ("call", "put"):
+        cfg = selected_models[target]
+        _train_log(
+            f"selected {target}: k={cfg['k']} vote_threshold={cfg['vote_threshold']} "
+            f"spacing={cfg['candidate_spacing']} macro_f1={cfg['validation_macro_f1']:.4f}",
+            quiet,
+        )
 
     metrics_rows: list[dict[str, Any]] = []
     confusion_rows: list[dict[str, Any]] = []
@@ -1447,6 +1709,7 @@ def train_lorentzian_suite(
 
     baseline_models = ("majority_class", "persistence", "logistic_regression", "manhattan_knn")
     for target in ("call", "put"):
+        _train_log(f"evaluating target={target}...", quiet)
         selected = selected_models[target]
         feature_columns = feature_sets[selected["feature_set"]]
         target_work = _prepare_target_frame(frame, feature_columns=feature_columns, target=target)
@@ -1469,6 +1732,8 @@ def train_lorentzian_suite(
             lorentzian_train_positions = lorentzian_train_positions[-train_eval_rows:]
 
         for model_name in ("lorentzian_knn", *baseline_models):
+            t_model = time.perf_counter()
+            _train_log(f"  {model_name} ...", quiet)
             if model_name == "lorentzian_knn":
                 distance_mode = "lorentzian"
                 y_pred_train, score_train = _walkforward_distance_predictions(
@@ -1480,6 +1745,8 @@ def train_lorentzian_suite(
                     candidate_spacing=selected["candidate_spacing"],
                     mode=distance_mode,
                     reference_chunk_size=reference_chunk_size,
+                    max_workers=resolved_max_workers,
+                    quiet=quiet,
                 )
                 train_eval_frame = train_frame.iloc[lorentzian_train_positions].reset_index(drop=True)
                 prediction_frame = _prediction_frame(
@@ -1527,6 +1794,7 @@ def train_lorentzian_suite(
                     mode=distance_mode,
                     query_batch_size=query_batch_size,
                     reference_chunk_size=reference_chunk_size,
+                    max_workers=resolved_max_workers,
                 )
                 validation_prediction_frame = _prediction_frame(
                     validation_frame,
@@ -1577,6 +1845,7 @@ def train_lorentzian_suite(
                         mode=distance_mode,
                         query_batch_size=query_batch_size,
                         reference_chunk_size=reference_chunk_size,
+                        max_workers=resolved_max_workers,
                     )
                     test_prediction_frame = _prediction_frame(
                         test_frame,
@@ -1612,6 +1881,7 @@ def train_lorentzian_suite(
                     )
                     return_rows.extend(grouped_returns)
                     segment_rows.extend(grouped_segments)
+                _train_log(f"  {model_name} done ({time.perf_counter() - t_model:.2f}s)", quiet)
                 continue
 
             if model_name == "majority_class":
@@ -1701,6 +1971,7 @@ def train_lorentzian_suite(
                     )
                     return_rows.extend(grouped_returns)
                     segment_rows.extend(grouped_segments)
+                _train_log(f"  {model_name} done ({time.perf_counter() - t_model:.2f}s)", quiet)
                 continue
 
             if model_name == "persistence":
@@ -1746,13 +2017,6 @@ def train_lorentzian_suite(
                 return_rows.extend(grouped_returns)
                 segment_rows.extend(grouped_segments)
 
-                validation_labels = pd.concat(
-                    [
-                        train_frame[["y_true"]],
-                        validation_frame[["y_true"]],
-                    ],
-                    ignore_index=True,
-                )["y_true"].to_numpy(dtype=np.float64)
                 validation_predictions = np.full(validation_frame.shape[0], np.nan, dtype=np.float64)
                 validation_scores = np.full(validation_frame.shape[0], np.nan, dtype=np.float64)
                 if validation_frame.shape[0] > 0:
@@ -1842,6 +2106,7 @@ def train_lorentzian_suite(
                     )
                     return_rows.extend(grouped_returns)
                     segment_rows.extend(grouped_segments)
+                _train_log(f"  {model_name} done ({time.perf_counter() - t_model:.2f}s)", quiet)
                 continue
 
             if model_name == "logistic_regression":
@@ -1964,6 +2229,7 @@ def train_lorentzian_suite(
                     )
                     return_rows.extend(grouped_returns)
                     segment_rows.extend(grouped_segments)
+                _train_log(f"  {model_name} done ({time.perf_counter() - t_model:.2f}s)", quiet)
                 continue
 
             if model_name == "manhattan_knn":
@@ -1977,6 +2243,8 @@ def train_lorentzian_suite(
                     candidate_spacing=selected["candidate_spacing"],
                     mode=distance_mode,
                     reference_chunk_size=reference_chunk_size,
+                    max_workers=resolved_max_workers,
+                    quiet=quiet,
                 )
                 train_eval_frame = train_frame.iloc[lorentzian_train_positions].reset_index(drop=True)
                 prediction_frame = _prediction_frame(
@@ -2024,6 +2292,7 @@ def train_lorentzian_suite(
                     mode=distance_mode,
                     query_batch_size=query_batch_size,
                     reference_chunk_size=reference_chunk_size,
+                    max_workers=resolved_max_workers,
                 )
                 validation_prediction_frame = _prediction_frame(
                     validation_frame,
@@ -2074,6 +2343,7 @@ def train_lorentzian_suite(
                         mode=distance_mode,
                         query_batch_size=query_batch_size,
                         reference_chunk_size=reference_chunk_size,
+                        max_workers=resolved_max_workers,
                     )
                     prediction_frame = _prediction_frame(
                         test_frame,
@@ -2109,7 +2379,9 @@ def train_lorentzian_suite(
                     )
                     return_rows.extend(grouped_returns)
                     segment_rows.extend(grouped_segments)
+                _train_log(f"  {model_name} done ({time.perf_counter() - t_model:.2f}s)", quiet)
 
+        _train_log(f"  ablations for target={target}...", quiet)
         for ablation_feature_set_name in ablation_feature_set_names:
             if ablation_feature_set_name == selected["feature_set"]:
                 continue
@@ -2167,6 +2439,7 @@ def train_lorentzian_suite(
                     mode="lorentzian",
                     query_batch_size=query_batch_size,
                     reference_chunk_size=reference_chunk_size,
+                    max_workers=resolved_max_workers,
                 )
                 prediction_frame = _prediction_frame(
                     query_frame,
@@ -2219,6 +2492,7 @@ def train_lorentzian_suite(
         "train_eval_rows": train_eval_rows,
         "query_batch_size": query_batch_size,
         "reference_chunk_size": reference_chunk_size,
+        "max_workers": resolved_max_workers,
         "tuning_feature_set": tuning_feature_set_name,
         "ablation_feature_sets": ablation_feature_set_names,
         "k_grid": k_grid,
@@ -2237,6 +2511,7 @@ def train_lorentzian_suite(
     return_diagnostics_frame.to_csv(run_root / RETURN_DIAGNOSTICS_FILENAME, index=False)
     segment_diagnostics_frame.to_csv(run_root / SEGMENT_DIAGNOSTICS_FILENAME, index=False)
     _write_stage_sliced_artifacts(run_root, metrics_frame, predictions_frame, confusion_frame)
+    _train_log(f"wrote artifacts to {run_root}", quiet)
 
     call_columns = feature_sets[selected_models["call"]["feature_set"]]
     put_columns = feature_sets[selected_models["put"]["feature_set"]]
@@ -2269,10 +2544,12 @@ def train_lorentzian_suite(
     )
     (run_root / RUN_SUMMARY_FILENAME).write_text(summary_markdown, encoding="utf-8")
 
+    _train_log("verifying run...", quiet)
     verification_report = _verify_training_run(run_root)
     if verification_report["issues"]:
         raise RuntimeError(f"Training run verification failed: {verification_report['summary']}")
 
+    _train_log(f"run complete ({time.perf_counter() - t_total:.2f}s)", quiet)
     return {
         "run_root": run_root,
         "freeze_report": freeze_report,
