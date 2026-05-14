@@ -142,6 +142,21 @@ class DatasetBundle:
     verification_report: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class DistanceBackend:
+    requested_device: str
+    resolved_device: str
+    backend: str
+    gpu_name: str | None = None
+    cupy_version: str | None = None
+    cuda_runtime_version: str | None = None
+    cuda_driver_version: str | None = None
+
+
+_CUPY_MODULE: Any | None = None
+_CUPY_IMPORT_ERROR: Exception | None = None
+
+
 def _resolve_max_workers(max_workers: int | None) -> int:
     if max_workers is None:
         return 1
@@ -159,6 +174,121 @@ def _default_training_workers(*, smoke: bool) -> int:
 def _train_log(msg: str, quiet: bool) -> None:
     if not quiet:
         print(f"[train] {msg}")
+
+
+def _format_cuda_version(version: int | None) -> str | None:
+    if version is None:
+        return None
+    major = version // 1000
+    minor = (version % 1000) // 10
+    return f"{major}.{minor}"
+
+
+def _load_cupy() -> Any:
+    global _CUPY_MODULE, _CUPY_IMPORT_ERROR
+    if _CUPY_MODULE is not None:
+        return _CUPY_MODULE
+    if _CUPY_IMPORT_ERROR is not None:
+        raise RuntimeError(
+            "distance_device='cuda' requires CuPy with a working CUDA runtime. "
+            "Install the optional GPU dependency, for example: "
+            "python -m pip install -r requirements-gpu-cuda13.txt"
+        ) from _CUPY_IMPORT_ERROR
+    try:
+        if "CUPY_CACHE_DIR" not in os.environ:
+            cupy_cache_dir = Path(".cache") / "cupy"
+            cupy_cache_dir.mkdir(parents=True, exist_ok=True)
+            os.environ["CUPY_CACHE_DIR"] = str(cupy_cache_dir.resolve())
+        import cupy as cp  # type: ignore
+
+        if cp.cuda.runtime.getDeviceCount() <= 0:
+            raise RuntimeError("CuPy is installed, but no CUDA device is available")
+        if not hasattr(cp, "lexsort"):
+            raise RuntimeError("CuPy backend does not expose lexsort, required for deterministic top-k")
+        _CUPY_MODULE = cp
+        return cp
+    except Exception as exc:
+        _CUPY_IMPORT_ERROR = exc
+        raise RuntimeError(
+            "distance_device='cuda' requires CuPy with a working CUDA runtime. "
+            "Install the optional GPU dependency, for example: "
+            "python -m pip install -r requirements-gpu-cuda13.txt"
+        ) from exc
+
+
+def _try_load_cupy() -> Any | None:
+    try:
+        return _load_cupy()
+    except RuntimeError:
+        return None
+
+
+def _cuda_backend_info(cp: Any, requested_device: str) -> DistanceBackend:
+    runtime_version: int | None = None
+    driver_version: int | None = None
+    gpu_name: str | None = None
+    try:
+        runtime_version = int(cp.cuda.runtime.runtimeGetVersion())
+    except Exception:
+        runtime_version = None
+    try:
+        driver_version = int(cp.cuda.runtime.driverGetVersion())
+    except Exception:
+        driver_version = None
+    try:
+        props = cp.cuda.runtime.getDeviceProperties(0)
+        raw_name = props.get("name") if isinstance(props, dict) else None
+        if isinstance(raw_name, bytes):
+            gpu_name = raw_name.decode("utf-8", errors="replace")
+        elif raw_name is not None:
+            gpu_name = str(raw_name)
+    except Exception:
+        gpu_name = None
+    return DistanceBackend(
+        requested_device=requested_device,
+        resolved_device="cuda",
+        backend="cupy",
+        gpu_name=gpu_name,
+        cupy_version=str(getattr(cp, "__version__", "")) or None,
+        cuda_runtime_version=_format_cuda_version(runtime_version),
+        cuda_driver_version=_format_cuda_version(driver_version),
+    )
+
+
+def _resolve_distance_backend(distance_device: str) -> DistanceBackend:
+    requested_device = str(distance_device).lower()
+    if requested_device not in {"cpu", "cuda", "auto"}:
+        raise ValueError("distance_device must be one of: cpu, cuda, auto")
+    if requested_device == "cpu":
+        return DistanceBackend(
+            requested_device=requested_device,
+            resolved_device="cpu",
+            backend="numpy",
+        )
+    if requested_device == "cuda":
+        return _cuda_backend_info(_load_cupy(), requested_device)
+    cp = _try_load_cupy()
+    if cp is None:
+        return DistanceBackend(
+            requested_device=requested_device,
+            resolved_device="cpu",
+            backend="numpy",
+        )
+    return _cuda_backend_info(cp, requested_device)
+
+
+def _distance_backend_to_config(backend: DistanceBackend) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "requested_distance_device": backend.requested_device,
+        "resolved_distance_device": backend.resolved_device,
+        "distance_backend": backend.backend,
+    }
+    if backend.resolved_device == "cuda":
+        payload["gpu_name"] = backend.gpu_name
+        payload["cupy_version"] = backend.cupy_version
+        payload["cuda_runtime_version"] = backend.cuda_runtime_version
+        payload["cuda_driver_version"] = backend.cuda_driver_version
+    return payload
 
 
 def _read_json_file(path: Path) -> dict[str, Any]:
@@ -535,6 +665,21 @@ def _distance_chunk(
     raise ValueError(f"Unsupported distance mode: {mode}")
 
 
+def _distance_chunk_cuda(
+    cp: Any,
+    query_chunk: Any,
+    reference_chunk: Any,
+    *,
+    mode: str,
+) -> Any:
+    delta = cp.abs(query_chunk[:, cp.newaxis, :] - reference_chunk[cp.newaxis, :, :])
+    if mode == "lorentzian":
+        return cp.log1p(delta).sum(axis=2, dtype=cp.float64)
+    if mode == "manhattan":
+        return delta.sum(axis=2, dtype=cp.float64)
+    raise ValueError(f"Unsupported distance mode: {mode}")
+
+
 def _update_topk(
     best_distances: np.ndarray,
     best_indices: np.ndarray,
@@ -565,6 +710,87 @@ def _update_topk(
     return updated_distances, updated_indices
 
 
+def _update_topk_cuda(
+    cp: Any,
+    best_distances: Any,
+    best_indices: Any,
+    new_distances: Any,
+    new_indices: Any,
+    max_k: int,
+) -> tuple[Any, Any]:
+    combined_distances = cp.concatenate([best_distances, new_distances], axis=1)
+    combined_indices = cp.concatenate([best_indices, new_indices], axis=1)
+    updated_distances = cp.empty((combined_distances.shape[0], max_k), dtype=combined_distances.dtype)
+    updated_indices = cp.empty((combined_indices.shape[0], max_k), dtype=combined_indices.dtype)
+    for row in range(combined_distances.shape[0]):
+        keys = cp.stack((combined_indices[row].astype(cp.float64), combined_distances[row]))
+        order = cp.lexsort(keys)[:max_k]
+        updated_distances[row] = combined_distances[row, order]
+        updated_indices[row] = combined_indices[row, order]
+    updated_indices = cp.where(cp.isfinite(updated_distances), updated_indices, -1)
+    return updated_distances, updated_indices
+
+
+def _batched_topk_neighbors_cuda(
+    query_matrix: np.ndarray,
+    reference_matrix: np.ndarray,
+    reference_indices: np.ndarray,
+    *,
+    max_k: int,
+    mode: str,
+    query_batch_size: int,
+    reference_chunk_size: int,
+    query_reference_limits: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    if reference_matrix.shape[0] == 0:
+        empty_indices = np.full((query_matrix.shape[0], 0), -1, dtype=np.int64)
+        empty_distances = np.full((query_matrix.shape[0], 0), np.nan, dtype=np.float64)
+        return empty_indices, empty_distances
+
+    cp = _load_cupy()
+    reference_gpu = cp.asarray(reference_matrix, dtype=cp.float32)
+    reference_indices_gpu = cp.asarray(reference_indices, dtype=cp.int64)
+    limits_gpu = (
+        cp.asarray(query_reference_limits, dtype=cp.int64)
+        if query_reference_limits is not None
+        else None
+    )
+    effective_k = min(max_k, reference_matrix.shape[0])
+    all_indices = np.full((query_matrix.shape[0], effective_k), -1, dtype=np.int64)
+    all_distances = np.full((query_matrix.shape[0], effective_k), np.inf, dtype=np.float64)
+
+    for query_start in range(0, query_matrix.shape[0], query_batch_size):
+        query_end = min(query_start + query_batch_size, query_matrix.shape[0])
+        query_chunk = cp.asarray(query_matrix[query_start:query_end], dtype=cp.float32)
+        query_limits = limits_gpu[query_start:query_end] if limits_gpu is not None else None
+        best_distances = cp.full((query_chunk.shape[0], effective_k), cp.inf, dtype=cp.float64)
+        best_indices = cp.full((query_chunk.shape[0], effective_k), -1, dtype=cp.int64)
+
+        for reference_start in range(0, reference_matrix.shape[0], reference_chunk_size):
+            reference_end = min(reference_start + reference_chunk_size, reference_matrix.shape[0])
+            reference_chunk = reference_gpu[reference_start:reference_end]
+            chunk_reference_indices = reference_indices_gpu[reference_start:reference_end]
+            chunk_distances = _distance_chunk_cuda(cp, query_chunk, reference_chunk, mode=mode)
+            if query_limits is not None:
+                valid = chunk_reference_indices[cp.newaxis, :] < query_limits[:, cp.newaxis]
+                chunk_distances = cp.where(valid, chunk_distances, cp.inf)
+            chunk_indices = cp.broadcast_to(chunk_reference_indices, chunk_distances.shape)
+            best_distances, best_indices = _update_topk_cuda(
+                cp,
+                best_distances,
+                best_indices,
+                chunk_distances,
+                chunk_indices,
+                effective_k,
+            )
+
+        all_indices[query_start:query_end] = cp.asnumpy(best_indices)
+        all_distances[query_start:query_end] = cp.asnumpy(best_distances)
+
+    all_indices[~np.isfinite(all_distances)] = -1
+    return all_indices, all_distances
+
+
 def _batched_topk_neighbors(
     query_matrix: np.ndarray,
     reference_matrix: np.ndarray,
@@ -575,11 +801,28 @@ def _batched_topk_neighbors(
     query_batch_size: int,
     reference_chunk_size: int,
     max_workers: int = 1,
+    distance_device: str = "cpu",
+    query_reference_limits: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     if reference_matrix.shape[0] == 0:
         empty_indices = np.full((query_matrix.shape[0], 0), -1, dtype=np.int64)
         empty_distances = np.full((query_matrix.shape[0], 0), np.nan, dtype=np.float64)
         return empty_indices, empty_distances
+
+    backend = _resolve_distance_backend(distance_device)
+    if backend.resolved_device == "cuda":
+        return _batched_topk_neighbors_cuda(
+            query_matrix,
+            reference_matrix,
+            reference_indices,
+            max_k=max_k,
+            mode=mode,
+            query_batch_size=query_batch_size,
+            reference_chunk_size=reference_chunk_size,
+            query_reference_limits=query_reference_limits,
+        )
+    if query_reference_limits is not None:
+        raise ValueError("query_reference_limits is only supported by the CUDA distance backend")
 
     max_workers = _resolve_max_workers(max_workers)
     all_indices = np.full((query_matrix.shape[0], max_k), -1, dtype=np.int64)
@@ -658,6 +901,7 @@ def _static_distance_predictions(
     query_batch_size: int,
     reference_chunk_size: int,
     max_workers: int = 1,
+    distance_device: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray]:
     if candidate_spacing <= 0:
         raise ValueError("candidate_spacing must be positive")
@@ -672,6 +916,7 @@ def _static_distance_predictions(
         query_batch_size=query_batch_size,
         reference_chunk_size=reference_chunk_size,
         max_workers=max_workers,
+        distance_device=distance_device,
     )
     if top_indices.shape[1] == 0:
         return (
@@ -693,6 +938,7 @@ def _walkforward_distance_predictions_serial(
     mode: str,
     reference_chunk_size: int,
     quiet: bool = False,
+    distance_device: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray]:
     predictions = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
     scores = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
@@ -716,6 +962,7 @@ def _walkforward_distance_predictions_serial(
             query_batch_size=1,
             reference_chunk_size=reference_chunk_size,
             max_workers=1,
+            distance_device=distance_device,
         )
         neighbor_labels = y[top_indices]
         prediction, score = _vote_from_neighbor_labels(
@@ -725,6 +972,82 @@ def _walkforward_distance_predictions_serial(
         )
         predictions[offset] = prediction[0]
         scores[offset] = score[0]
+    return predictions, scores
+
+
+def _vote_walkforward_neighbors(
+    y: np.ndarray,
+    top_indices: np.ndarray,
+    top_distances: np.ndarray,
+    *,
+    k: int,
+    vote_threshold: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    predictions = np.full(top_indices.shape[0], np.nan, dtype=np.float64)
+    scores = np.full(top_indices.shape[0], np.nan, dtype=np.float64)
+    for row in range(top_indices.shape[0]):
+        valid = (top_indices[row] >= 0) & np.isfinite(top_distances[row])
+        if not valid.any():
+            continue
+        neighbor_labels = y[top_indices[row, valid]][np.newaxis, :]
+        prediction, score = _vote_from_neighbor_labels(
+            neighbor_labels,
+            k=k,
+            vote_threshold=vote_threshold,
+        )
+        predictions[row] = prediction[0]
+        scores[row] = score[0]
+    return predictions, scores
+
+
+def _walkforward_distance_predictions_cuda(
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    eval_positions: np.ndarray,
+    k: int,
+    vote_threshold: int,
+    candidate_spacing: int,
+    mode: str,
+    query_batch_size: int,
+    reference_chunk_size: int,
+    quiet: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    predictions = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
+    scores = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
+    total = eval_positions.shape[0]
+    report_every = max(1, total // 10)
+    for start in range(0, total, query_batch_size):
+        if not quiet and start > 0 and start % report_every == 0:
+            with _WALKFORWARD_PROGRESS_LOCK:
+                print(f"[train]    walkforward {start}/{total} positions...", flush=True)
+        end = min(start + query_batch_size, total)
+        chunk_positions = eval_positions[start:end]
+        max_position = int(chunk_positions.max(initial=0))
+        candidate_positions = np.arange(max_position, dtype=np.int64)[::candidate_spacing]
+        if candidate_positions.size == 0:
+            continue
+        top_indices, top_distances = _batched_topk_neighbors(
+            X[chunk_positions],
+            X[candidate_positions],
+            candidate_positions,
+            max_k=k,
+            mode=mode,
+            query_batch_size=query_batch_size,
+            reference_chunk_size=reference_chunk_size,
+            max_workers=1,
+            distance_device="cuda",
+            query_reference_limits=chunk_positions,
+        )
+        chunk_predictions, chunk_scores = _vote_walkforward_neighbors(
+            y,
+            top_indices,
+            top_distances,
+            k=k,
+            vote_threshold=vote_threshold,
+        )
+        predictions[start:end] = chunk_predictions
+        scores[start:end] = chunk_scores
     return predictions, scores
 
 
@@ -738,9 +1061,26 @@ def _walkforward_distance_predictions(
     candidate_spacing: int,
     mode: str,
     reference_chunk_size: int,
+    query_batch_size: int = 32,
     max_workers: int = 1,
     quiet: bool = False,
+    distance_device: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray]:
+    backend = _resolve_distance_backend(distance_device)
+    if backend.resolved_device == "cuda":
+        return _walkforward_distance_predictions_cuda(
+            X,
+            y,
+            eval_positions=eval_positions,
+            k=k,
+            vote_threshold=vote_threshold,
+            candidate_spacing=candidate_spacing,
+            mode=mode,
+            query_batch_size=query_batch_size,
+            reference_chunk_size=reference_chunk_size,
+            quiet=quiet,
+        )
+
     max_workers = _resolve_max_workers(max_workers)
     if max_workers == 1 or eval_positions.shape[0] <= 1:
         return _walkforward_distance_predictions_serial(
@@ -753,6 +1093,7 @@ def _walkforward_distance_predictions(
             mode=mode,
             reference_chunk_size=reference_chunk_size,
             quiet=quiet,
+            distance_device=backend.resolved_device,
         )
 
     chunks = [
@@ -772,6 +1113,7 @@ def _walkforward_distance_predictions(
             mode=mode,
             reference_chunk_size=reference_chunk_size,
             quiet=quiet,
+            distance_device=backend.resolved_device,
         )
 
     with ThreadPoolExecutor(max_workers=min(max_workers, len(chunks))) as executor:
@@ -1178,6 +1520,7 @@ def _build_validation_grid_for_target(
     query_batch_size: int,
     reference_chunk_size: int,
     max_workers: int = 1,
+    distance_device: str = "cpu",
 ) -> pd.DataFrame:
     target_work = _prepare_target_frame(frame, feature_columns=feature_columns, target=target)
     train_mask = target_work["split"] == "train"
@@ -1202,6 +1545,7 @@ def _build_validation_grid_for_target(
             query_batch_size=query_batch_size,
             reference_chunk_size=reference_chunk_size,
             max_workers=max_workers,
+            distance_device=distance_device,
         )
         neighbor_labels = y_train[top_indices]
         validation_grid_rows.extend(
@@ -1230,6 +1574,7 @@ def _build_validation_grids_for_targets(
     query_batch_size: int,
     reference_chunk_size: int,
     max_workers: int = 1,
+    distance_device: str = "cpu",
     quiet: bool = False,
 ) -> pd.DataFrame:
     target_frames = {
@@ -1267,6 +1612,7 @@ def _build_validation_grids_for_targets(
                     query_batch_size=query_batch_size,
                     reference_chunk_size=reference_chunk_size,
                     max_workers=max_workers,
+                    distance_device=distance_device,
                 )
                 for target in targets
             ],
@@ -1291,6 +1637,7 @@ def _build_validation_grids_for_targets(
             query_batch_size=query_batch_size,
             reference_chunk_size=reference_chunk_size,
             max_workers=max_workers,
+            distance_device=distance_device,
         )
         for target in targets:
             y_train = split_frames[target]["train"]["y_true"].astype(int).to_numpy()
@@ -1640,6 +1987,7 @@ def train_lorentzian_suite(
     query_batch_size: int = 32,
     reference_chunk_size: int = 512,
     max_workers: int | None = None,
+    distance_device: str = "cpu",
     quiet: bool = False,
 ) -> dict[str, Any]:
     t_total = time.perf_counter()
@@ -1660,8 +2008,13 @@ def train_lorentzian_suite(
         if max_workers is None
         else _resolve_max_workers(max_workers)
     )
+    distance_backend = _resolve_distance_backend(distance_device)
     run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    _train_log(f"run_id={run_id} workers={resolved_max_workers}", quiet)
+    _train_log(
+        f"run_id={run_id} workers={resolved_max_workers} "
+        f"distance_device={distance_backend.resolved_device}",
+        quiet,
+    )
     run_root = output_root / run_id
     run_root.mkdir(parents=True, exist_ok=True)
 
@@ -1686,6 +2039,7 @@ def train_lorentzian_suite(
         query_batch_size=query_batch_size,
         reference_chunk_size=reference_chunk_size,
         max_workers=resolved_max_workers,
+        distance_device=distance_backend.resolved_device,
         quiet=quiet,
     )
     _train_log(f"validation grid done ({time.perf_counter() - t_grid:.2f}s)", quiet)
@@ -1744,8 +2098,10 @@ def train_lorentzian_suite(
                     vote_threshold=selected["vote_threshold"],
                     candidate_spacing=selected["candidate_spacing"],
                     mode=distance_mode,
+                    query_batch_size=query_batch_size,
                     reference_chunk_size=reference_chunk_size,
                     max_workers=resolved_max_workers,
+                    distance_device=distance_backend.resolved_device,
                     quiet=quiet,
                 )
                 train_eval_frame = train_frame.iloc[lorentzian_train_positions].reset_index(drop=True)
@@ -1795,6 +2151,7 @@ def train_lorentzian_suite(
                     query_batch_size=query_batch_size,
                     reference_chunk_size=reference_chunk_size,
                     max_workers=resolved_max_workers,
+                    distance_device=distance_backend.resolved_device,
                 )
                 validation_prediction_frame = _prediction_frame(
                     validation_frame,
@@ -1846,6 +2203,7 @@ def train_lorentzian_suite(
                         query_batch_size=query_batch_size,
                         reference_chunk_size=reference_chunk_size,
                         max_workers=resolved_max_workers,
+                        distance_device=distance_backend.resolved_device,
                     )
                     test_prediction_frame = _prediction_frame(
                         test_frame,
@@ -2242,8 +2600,10 @@ def train_lorentzian_suite(
                     vote_threshold=selected["vote_threshold"],
                     candidate_spacing=selected["candidate_spacing"],
                     mode=distance_mode,
+                    query_batch_size=query_batch_size,
                     reference_chunk_size=reference_chunk_size,
                     max_workers=resolved_max_workers,
+                    distance_device=distance_backend.resolved_device,
                     quiet=quiet,
                 )
                 train_eval_frame = train_frame.iloc[lorentzian_train_positions].reset_index(drop=True)
@@ -2293,6 +2653,7 @@ def train_lorentzian_suite(
                     query_batch_size=query_batch_size,
                     reference_chunk_size=reference_chunk_size,
                     max_workers=resolved_max_workers,
+                    distance_device=distance_backend.resolved_device,
                 )
                 validation_prediction_frame = _prediction_frame(
                     validation_frame,
@@ -2344,6 +2705,7 @@ def train_lorentzian_suite(
                         query_batch_size=query_batch_size,
                         reference_chunk_size=reference_chunk_size,
                         max_workers=resolved_max_workers,
+                        distance_device=distance_backend.resolved_device,
                     )
                     prediction_frame = _prediction_frame(
                         test_frame,
@@ -2440,6 +2802,7 @@ def train_lorentzian_suite(
                     query_batch_size=query_batch_size,
                     reference_chunk_size=reference_chunk_size,
                     max_workers=resolved_max_workers,
+                    distance_device=distance_backend.resolved_device,
                 )
                 prediction_frame = _prediction_frame(
                     query_frame,
@@ -2500,6 +2863,7 @@ def train_lorentzian_suite(
         "candidate_spacing_grid": candidate_spacing_grid,
         "default_model_feature_columns": int(len(bundle.manifest["default_model_feature_columns"])),
     }
+    run_config.update(_distance_backend_to_config(distance_backend))
 
     _write_json_file(run_root / FREEZE_REPORT_FILENAME, freeze_report)
     _write_json_file(run_root / RUN_CONFIG_FILENAME, run_config)
