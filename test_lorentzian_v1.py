@@ -637,6 +637,77 @@ class LorentzianV1UnitTests(unittest.TestCase):
         np.testing.assert_array_equal(cuda_pred, cpu_pred)
         np.testing.assert_allclose(cuda_score, cpu_score, rtol=1e-6, atol=1e-6)
 
+    def test_cuda_validation_grid_matches_cpu_for_multiple_spacings_when_available(self) -> None:
+        if _resolve_distance_backend("auto").resolved_device != "cuda":
+            self.skipTest("CUDA backend is unavailable")
+        frame = pd.DataFrame(
+            {
+                "DateTime": [
+                    "2024-01-01 09:30",
+                    "2024-01-01 09:31",
+                    "2024-01-01 09:32",
+                    "2024-01-01 09:33",
+                    "2024-01-01 09:34",
+                    "2024-01-01 09:35",
+                    "2024-01-02 09:30",
+                    "2024-01-02 09:31",
+                    "2024-01-02 09:32",
+                ],
+                "trade_date": [
+                    "2024-01-01",
+                    "2024-01-01",
+                    "2024-01-01",
+                    "2024-01-01",
+                    "2024-01-01",
+                    "2024-01-01",
+                    "2024-01-02",
+                    "2024-01-02",
+                    "2024-01-02",
+                ],
+                "minute_index": [0, 1, 2, 3, 4, 5, 0, 1, 2],
+                "split": [
+                    "train",
+                    "train",
+                    "train",
+                    "train",
+                    "train",
+                    "train",
+                    "validation",
+                    "validation",
+                    "validation",
+                ],
+                "dte_numeric": [1, 1, 1, 1, 1, 1, 0, 0, 0],
+                "weekday_numeric": [1, 1, 1, 1, 1, 1, 2, 2, 2],
+                "call_next_ret": [-0.02, 0.02, -0.01, 0.03, 0.01, -0.04, 0.03, -0.02, 0.04],
+                "put_next_ret": [0.02, -0.02, 0.01, -0.03, -0.01, 0.04, -0.03, 0.02, -0.04],
+                "call_label": [-1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0],
+                "put_label": [1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0],
+                "z_feature": [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 1.9, 7.9, 9.8],
+            }
+        )
+        common_kwargs = {
+            "feature_columns": ["z_feature"],
+            "targets": ("call", "put"),
+            "feature_set_name": "full_v1_default",
+            "k_grid": [1, 2],
+            "vote_threshold_grid": [0, 1],
+            "candidate_spacing_grid": [1, 2, 4],
+            "query_batch_size": 2,
+            "reference_chunk_size": 3,
+            "quiet": True,
+        }
+        cpu_grid = _build_validation_grids_for_targets(
+            frame,
+            **common_kwargs,
+            distance_device="cpu",
+        ).sort_values(["target", "candidate_spacing", "k", "vote_threshold"]).reset_index(drop=True)
+        cuda_grid = _build_validation_grids_for_targets(
+            frame,
+            **common_kwargs,
+            distance_device="cuda",
+        ).sort_values(["target", "candidate_spacing", "k", "vote_threshold"]).reset_index(drop=True)
+        pd.testing.assert_frame_equal(cuda_grid, cpu_grid)
+
     def test_cuda_walkforward_predictions_match_cpu_when_available(self) -> None:
         if _resolve_distance_backend("auto").resolved_device != "cuda":
             self.skipTest("CUDA backend is unavailable")

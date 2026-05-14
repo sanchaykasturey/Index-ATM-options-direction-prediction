@@ -720,13 +720,12 @@ def _update_topk_cuda(
 ) -> tuple[Any, Any]:
     combined_distances = cp.concatenate([best_distances, new_distances], axis=1)
     combined_indices = cp.concatenate([best_indices, new_indices], axis=1)
-    updated_distances = cp.empty((combined_distances.shape[0], max_k), dtype=combined_distances.dtype)
-    updated_indices = cp.empty((combined_indices.shape[0], max_k), dtype=combined_indices.dtype)
-    for row in range(combined_distances.shape[0]):
-        keys = cp.stack((combined_indices[row].astype(cp.float64), combined_distances[row]))
-        order = cp.lexsort(keys)[:max_k]
-        updated_distances[row] = combined_distances[row, order]
-        updated_indices[row] = combined_indices[row, order]
+    index_order = cp.argsort(combined_indices, axis=1, kind="stable")
+    index_sorted_distances = cp.take_along_axis(combined_distances, index_order, axis=1)
+    distance_order = cp.argsort(index_sorted_distances, axis=1, kind="stable")[:, :max_k]
+    selected_positions = cp.take_along_axis(index_order, distance_order, axis=1)
+    updated_distances = cp.take_along_axis(combined_distances, selected_positions, axis=1)
+    updated_indices = cp.take_along_axis(combined_indices, selected_positions, axis=1)
     updated_indices = cp.where(cp.isfinite(updated_distances), updated_indices, -1)
     return updated_distances, updated_indices
 
@@ -789,6 +788,116 @@ def _batched_topk_neighbors_cuda(
 
     all_indices[~np.isfinite(all_distances)] = -1
     return all_indices, all_distances
+
+
+def _batched_topk_neighbors_for_candidate_spacings_cuda(
+    query_matrix: np.ndarray,
+    reference_matrix: np.ndarray,
+    candidate_spacing_grid: list[int],
+    *,
+    max_k: int,
+    mode: str,
+    query_batch_size: int,
+    reference_chunk_size: int,
+) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+    if any(candidate_spacing <= 0 for candidate_spacing in candidate_spacing_grid):
+        raise ValueError("candidate_spacing values must be positive")
+
+    spacings = sorted(set(candidate_spacing_grid))
+    if reference_matrix.shape[0] == 0:
+        empty_indices = np.full((query_matrix.shape[0], 0), -1, dtype=np.int64)
+        empty_distances = np.full((query_matrix.shape[0], 0), np.nan, dtype=np.float64)
+        return {candidate_spacing: (empty_indices, empty_distances) for candidate_spacing in spacings}
+
+    cp = _load_cupy()
+    reference_gpu = cp.asarray(reference_matrix, dtype=cp.float32)
+    reference_indices_gpu = cp.arange(reference_matrix.shape[0], dtype=cp.int64)
+    effective_ks = {
+        candidate_spacing: min(
+            max_k,
+            int(np.arange(reference_matrix.shape[0], dtype=np.int64)[::candidate_spacing].shape[0]),
+        )
+        for candidate_spacing in spacings
+    }
+    all_indices = {
+        candidate_spacing: np.full(
+            (query_matrix.shape[0], effective_k),
+            -1,
+            dtype=np.int64,
+        )
+        for candidate_spacing, effective_k in effective_ks.items()
+    }
+    all_distances = {
+        candidate_spacing: np.full(
+            (query_matrix.shape[0], effective_k),
+            np.inf,
+            dtype=np.float64,
+        )
+        for candidate_spacing, effective_k in effective_ks.items()
+    }
+
+    for query_start in range(0, query_matrix.shape[0], query_batch_size):
+        query_end = min(query_start + query_batch_size, query_matrix.shape[0])
+        query_chunk = cp.asarray(query_matrix[query_start:query_end], dtype=cp.float32)
+        best_distances_by_spacing = {
+            candidate_spacing: cp.full(
+                (query_chunk.shape[0], effective_k),
+                cp.inf,
+                dtype=cp.float64,
+            )
+            for candidate_spacing, effective_k in effective_ks.items()
+        }
+        best_indices_by_spacing = {
+            candidate_spacing: cp.full(
+                (query_chunk.shape[0], effective_k),
+                -1,
+                dtype=cp.int64,
+            )
+            for candidate_spacing, effective_k in effective_ks.items()
+        }
+
+        for reference_start in range(0, reference_matrix.shape[0], reference_chunk_size):
+            reference_end = min(reference_start + reference_chunk_size, reference_matrix.shape[0])
+            reference_chunk = reference_gpu[reference_start:reference_end]
+            chunk_distances = _distance_chunk_cuda(cp, query_chunk, reference_chunk, mode=mode)
+            chunk_reference_indices_np = np.arange(reference_start, reference_end, dtype=np.int64)
+            chunk_reference_indices_gpu = reference_indices_gpu[reference_start:reference_end]
+
+            for candidate_spacing in spacings:
+                first_spacing_position = (-reference_start) % candidate_spacing
+                if first_spacing_position >= chunk_reference_indices_np.size:
+                    continue
+                spacing_distances = chunk_distances[:, first_spacing_position::candidate_spacing]
+                spacing_reference_indices = chunk_reference_indices_gpu[
+                    first_spacing_position::candidate_spacing
+                ]
+                spacing_indices = cp.broadcast_to(spacing_reference_indices, spacing_distances.shape)
+                best_distances, best_indices = _update_topk_cuda(
+                    cp,
+                    best_distances_by_spacing[candidate_spacing],
+                    best_indices_by_spacing[candidate_spacing],
+                    spacing_distances,
+                    spacing_indices,
+                    effective_ks[candidate_spacing],
+                )
+                best_distances_by_spacing[candidate_spacing] = best_distances
+                best_indices_by_spacing[candidate_spacing] = best_indices
+
+        for candidate_spacing in spacings:
+            all_indices[candidate_spacing][query_start:query_end] = cp.asnumpy(
+                best_indices_by_spacing[candidate_spacing]
+            )
+            all_distances[candidate_spacing][query_start:query_end] = cp.asnumpy(
+                best_distances_by_spacing[candidate_spacing]
+            )
+
+    for candidate_spacing in spacings:
+        all_indices[candidate_spacing][~np.isfinite(all_distances[candidate_spacing])] = -1
+
+    return {
+        candidate_spacing: (all_indices[candidate_spacing], all_distances[candidate_spacing])
+        for candidate_spacing in spacings
+    }
 
 
 def _batched_topk_neighbors(
@@ -889,6 +998,35 @@ def _vote_from_neighbor_labels(
     return prediction.astype(np.float64), score
 
 
+def _static_topk_neighbors(
+    X_reference: np.ndarray,
+    X_query: np.ndarray,
+    *,
+    k: int,
+    candidate_spacing: int,
+    mode: str,
+    query_batch_size: int,
+    reference_chunk_size: int,
+    max_workers: int = 1,
+    distance_device: str = "cpu",
+) -> tuple[np.ndarray, np.ndarray]:
+    if candidate_spacing <= 0:
+        raise ValueError("candidate_spacing must be positive")
+    candidate_reference_indices = np.arange(X_reference.shape[0], dtype=np.int64)[::candidate_spacing]
+    reference_matrix = X_reference[candidate_reference_indices]
+    return _batched_topk_neighbors(
+        X_query,
+        reference_matrix,
+        candidate_reference_indices,
+        max_k=k,
+        mode=mode,
+        query_batch_size=query_batch_size,
+        reference_chunk_size=reference_chunk_size,
+        max_workers=max_workers,
+        distance_device=distance_device,
+    )
+
+
 def _static_distance_predictions(
     X_reference: np.ndarray,
     y_reference: np.ndarray,
@@ -903,15 +1041,11 @@ def _static_distance_predictions(
     max_workers: int = 1,
     distance_device: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray]:
-    if candidate_spacing <= 0:
-        raise ValueError("candidate_spacing must be positive")
-    candidate_reference_indices = np.arange(X_reference.shape[0], dtype=np.int64)[::candidate_spacing]
-    reference_matrix = X_reference[candidate_reference_indices]
-    top_indices, _ = _batched_topk_neighbors(
+    top_indices, _ = _static_topk_neighbors(
+        X_reference,
         X_query,
-        reference_matrix,
-        candidate_reference_indices,
-        max_k=k,
+        k=k,
+        candidate_spacing=candidate_spacing,
         mode=mode,
         query_batch_size=query_batch_size,
         reference_chunk_size=reference_chunk_size,
@@ -1000,21 +1134,19 @@ def _vote_walkforward_neighbors(
     return predictions, scores
 
 
-def _walkforward_distance_predictions_cuda(
+def _walkforward_topk_neighbors_cuda(
     X: np.ndarray,
-    y: np.ndarray,
     *,
     eval_positions: np.ndarray,
     k: int,
-    vote_threshold: int,
     candidate_spacing: int,
     mode: str,
     query_batch_size: int,
     reference_chunk_size: int,
     quiet: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
-    predictions = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
-    scores = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
+    top_indices_all = np.full((eval_positions.shape[0], k), -1, dtype=np.int64)
+    top_distances_all = np.full((eval_positions.shape[0], k), np.inf, dtype=np.float64)
     total = eval_positions.shape[0]
     report_every = max(1, total // 10)
     for start in range(0, total, query_batch_size):
@@ -1039,16 +1171,42 @@ def _walkforward_distance_predictions_cuda(
             distance_device="cuda",
             query_reference_limits=chunk_positions,
         )
-        chunk_predictions, chunk_scores = _vote_walkforward_neighbors(
-            y,
-            top_indices,
-            top_distances,
-            k=k,
-            vote_threshold=vote_threshold,
-        )
-        predictions[start:end] = chunk_predictions
-        scores[start:end] = chunk_scores
-    return predictions, scores
+        top_indices_all[start:end, :top_indices.shape[1]] = top_indices
+        top_distances_all[start:end, :top_distances.shape[1]] = top_distances
+    top_indices_all[~np.isfinite(top_distances_all)] = -1
+    return top_indices_all, top_distances_all
+
+
+def _walkforward_distance_predictions_cuda(
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    eval_positions: np.ndarray,
+    k: int,
+    vote_threshold: int,
+    candidate_spacing: int,
+    mode: str,
+    query_batch_size: int,
+    reference_chunk_size: int,
+    quiet: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    top_indices, top_distances = _walkforward_topk_neighbors_cuda(
+        X,
+        eval_positions=eval_positions,
+        k=k,
+        candidate_spacing=candidate_spacing,
+        mode=mode,
+        query_batch_size=query_batch_size,
+        reference_chunk_size=reference_chunk_size,
+        quiet=quiet,
+    )
+    return _vote_walkforward_neighbors(
+        y,
+        top_indices,
+        top_distances,
+        k=k,
+        vote_threshold=vote_threshold,
+    )
 
 
 def _walkforward_distance_predictions(
@@ -1534,6 +1692,32 @@ def _build_validation_grid_for_target(
         raise ValueError(f"Training and validation rows are required for target {target} model selection")
 
     validation_grid_rows: list[dict[str, Any]] = []
+    distance_backend = _resolve_distance_backend(distance_device)
+    if distance_backend.resolved_device == "cuda":
+        top_indices_by_spacing = _batched_topk_neighbors_for_candidate_spacings_cuda(
+            X_validation,
+            X_train,
+            candidate_spacing_grid,
+            max_k=max(k_grid),
+            mode="lorentzian",
+            query_batch_size=query_batch_size,
+            reference_chunk_size=reference_chunk_size,
+        )
+        for candidate_spacing in candidate_spacing_grid:
+            top_indices, _ = top_indices_by_spacing[candidate_spacing]
+            validation_grid_rows.extend(
+                _validation_grid_rows_from_neighbor_labels(
+                    neighbor_labels=y_train[top_indices],
+                    y_validation=y_validation,
+                    target=target,
+                    feature_set_name=feature_set_name,
+                    candidate_spacing=candidate_spacing,
+                    k_grid=k_grid,
+                    vote_threshold_grid=vote_threshold_grid,
+                )
+            )
+        return pd.DataFrame.from_records(validation_grid_rows)
+
     for candidate_spacing in candidate_spacing_grid:
         candidate_indices = np.arange(X_train.shape[0], dtype=np.int64)[::candidate_spacing]
         top_indices, _ = _batched_topk_neighbors(
@@ -1625,6 +1809,36 @@ def _build_validation_grids_for_targets(
     X_validation = reference_validation.loc[:, feature_columns].to_numpy(dtype=np.float32)
 
     validation_grid_rows: list[dict[str, Any]] = []
+    distance_backend = _resolve_distance_backend(distance_device)
+    if distance_backend.resolved_device == "cuda":
+        top_indices_by_spacing = _batched_topk_neighbors_for_candidate_spacings_cuda(
+            X_validation,
+            X_train,
+            candidate_spacing_grid,
+            max_k=max(k_grid),
+            mode="lorentzian",
+            query_batch_size=query_batch_size,
+            reference_chunk_size=reference_chunk_size,
+        )
+        for candidate_spacing in candidate_spacing_grid:
+            _train_log(f"  candidate_spacing={candidate_spacing} (max_k={max(k_grid)})", quiet)
+            top_indices, _ = top_indices_by_spacing[candidate_spacing]
+            for target in targets:
+                y_train = split_frames[target]["train"]["y_true"].astype(int).to_numpy()
+                y_validation = split_frames[target]["validation"]["y_true"].astype(int).to_numpy()
+                validation_grid_rows.extend(
+                    _validation_grid_rows_from_neighbor_labels(
+                        neighbor_labels=y_train[top_indices],
+                        y_validation=y_validation,
+                        target=target,
+                        feature_set_name=feature_set_name,
+                        candidate_spacing=candidate_spacing,
+                        k_grid=k_grid,
+                        vote_threshold_grid=vote_threshold_grid,
+                    )
+                )
+        return pd.DataFrame.from_records(validation_grid_rows)
+
     for candidate_spacing in candidate_spacing_grid:
         _train_log(f"  candidate_spacing={candidate_spacing} (max_k={max(k_grid)})", quiet)
         candidate_indices = np.arange(X_train.shape[0], dtype=np.int64)[::candidate_spacing]
@@ -2061,6 +2275,169 @@ def train_lorentzian_suite(
     return_rows: list[dict[str, Any]] = []
     segment_rows: list[dict[str, Any]] = []
 
+    shareable_feature_sets: set[str] = set()
+    if distance_backend.resolved_device == "cuda":
+        for feature_set_name in set(ablation_feature_set_names) | {
+            selected_models["call"]["feature_set"],
+            selected_models["put"]["feature_set"],
+        }:
+            feature_set_columns = feature_sets[feature_set_name]
+            call_work = _prepare_target_frame(frame, feature_columns=feature_set_columns, target="call")
+            put_work = _prepare_target_frame(frame, feature_columns=feature_set_columns, target="put")
+            if all(
+                _same_row_identity(
+                    call_work.loc[call_work["split"] == split].reset_index(drop=True),
+                    put_work.loc[put_work["split"] == split].reset_index(drop=True),
+                )
+                for split in ("train", "validation", "test")
+            ):
+                shareable_feature_sets.add(feature_set_name)
+
+    shared_max_k_by_spacing: dict[tuple[str, int], int] = {}
+    for feature_set_name in shareable_feature_sets:
+        for selected in selected_models.values():
+            key = (feature_set_name, int(selected["candidate_spacing"]))
+            shared_max_k_by_spacing[key] = max(shared_max_k_by_spacing.get(key, 0), int(selected["k"]))
+
+    static_topk_cache: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray]] = {}
+    walkforward_topk_cache: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray]] = {}
+
+    def cache_scope(feature_set_name: str, target: str) -> tuple[str, str, str | None]:
+        if feature_set_name in shareable_feature_sets and distance_backend.resolved_device == "cuda":
+            return ("shared", feature_set_name, None)
+        return ("target", feature_set_name, target)
+
+    def cache_k(feature_set_name: str, k: int, candidate_spacing: int) -> int:
+        return max(k, shared_max_k_by_spacing.get((feature_set_name, candidate_spacing), k))
+
+    def cached_static_distance_predictions(
+        *,
+        feature_set_name: str,
+        target: str,
+        stage_name: str,
+        X_reference: np.ndarray,
+        y_reference: np.ndarray,
+        X_query: np.ndarray,
+        k: int,
+        vote_threshold: int,
+        candidate_spacing: int,
+        mode: str,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        scope = cache_scope(feature_set_name, target)
+        if scope[0] != "shared":
+            return _static_distance_predictions(
+                X_reference,
+                y_reference,
+                X_query,
+                k=k,
+                vote_threshold=vote_threshold,
+                candidate_spacing=candidate_spacing,
+                mode=mode,
+                query_batch_size=query_batch_size,
+                reference_chunk_size=reference_chunk_size,
+                max_workers=resolved_max_workers,
+                distance_device=distance_backend.resolved_device,
+            )
+
+        topk_k = cache_k(feature_set_name, k, candidate_spacing)
+        key = (
+            "static",
+            scope,
+            stage_name,
+            mode,
+            candidate_spacing,
+            topk_k,
+            X_reference.shape,
+            X_query.shape,
+        )
+        if key not in static_topk_cache:
+            static_topk_cache[key] = _static_topk_neighbors(
+                X_reference,
+                X_query,
+                k=topk_k,
+                candidate_spacing=candidate_spacing,
+                mode=mode,
+                query_batch_size=query_batch_size,
+                reference_chunk_size=reference_chunk_size,
+                max_workers=resolved_max_workers,
+                distance_device=distance_backend.resolved_device,
+            )
+        top_indices, _ = static_topk_cache[key]
+        if top_indices.shape[1] == 0:
+            return (
+                np.full(X_query.shape[0], np.nan, dtype=np.float64),
+                np.full(X_query.shape[0], np.nan, dtype=np.float64),
+            )
+        return _vote_from_neighbor_labels(
+            y_reference[top_indices],
+            k=k,
+            vote_threshold=vote_threshold,
+        )
+
+    def cached_walkforward_distance_predictions(
+        *,
+        feature_set_name: str,
+        target: str,
+        X: np.ndarray,
+        y: np.ndarray,
+        eval_positions: np.ndarray,
+        k: int,
+        vote_threshold: int,
+        candidate_spacing: int,
+        mode: str,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        scope = cache_scope(feature_set_name, target)
+        if scope[0] != "shared":
+            return _walkforward_distance_predictions(
+                X,
+                y,
+                eval_positions=eval_positions,
+                k=k,
+                vote_threshold=vote_threshold,
+                candidate_spacing=candidate_spacing,
+                mode=mode,
+                query_batch_size=query_batch_size,
+                reference_chunk_size=reference_chunk_size,
+                max_workers=resolved_max_workers,
+                distance_device=distance_backend.resolved_device,
+                quiet=quiet,
+            )
+
+        topk_k = cache_k(feature_set_name, k, candidate_spacing)
+        eval_signature = (
+            int(eval_positions.shape[0]),
+            int(eval_positions[0]) if eval_positions.size else -1,
+            int(eval_positions[-1]) if eval_positions.size else -1,
+        )
+        key = (
+            "walkforward",
+            scope,
+            mode,
+            candidate_spacing,
+            topk_k,
+            X.shape,
+            eval_signature,
+        )
+        if key not in walkforward_topk_cache:
+            walkforward_topk_cache[key] = _walkforward_topk_neighbors_cuda(
+                X,
+                eval_positions=eval_positions,
+                k=topk_k,
+                candidate_spacing=candidate_spacing,
+                mode=mode,
+                query_batch_size=query_batch_size,
+                reference_chunk_size=reference_chunk_size,
+                quiet=quiet,
+            )
+        top_indices, top_distances = walkforward_topk_cache[key]
+        return _vote_walkforward_neighbors(
+            y,
+            top_indices,
+            top_distances,
+            k=k,
+            vote_threshold=vote_threshold,
+        )
+
     baseline_models = ("majority_class", "persistence", "logistic_regression", "manhattan_knn")
     for target in ("call", "put"):
         _train_log(f"evaluating target={target}...", quiet)
@@ -2090,19 +2467,16 @@ def train_lorentzian_suite(
             _train_log(f"  {model_name} ...", quiet)
             if model_name == "lorentzian_knn":
                 distance_mode = "lorentzian"
-                y_pred_train, score_train = _walkforward_distance_predictions(
-                    X_train,
-                    y_train,
+                y_pred_train, score_train = cached_walkforward_distance_predictions(
+                    feature_set_name=selected["feature_set"],
+                    target=target,
+                    X=X_train,
+                    y=y_train,
                     eval_positions=lorentzian_train_positions,
                     k=selected["k"],
                     vote_threshold=selected["vote_threshold"],
                     candidate_spacing=selected["candidate_spacing"],
                     mode=distance_mode,
-                    query_batch_size=query_batch_size,
-                    reference_chunk_size=reference_chunk_size,
-                    max_workers=resolved_max_workers,
-                    distance_device=distance_backend.resolved_device,
-                    quiet=quiet,
                 )
                 train_eval_frame = train_frame.iloc[lorentzian_train_positions].reset_index(drop=True)
                 prediction_frame = _prediction_frame(
@@ -2140,18 +2514,17 @@ def train_lorentzian_suite(
                 return_rows.extend(grouped_returns)
                 segment_rows.extend(grouped_segments)
 
-                y_pred_validation, score_validation = _static_distance_predictions(
-                    X_train,
-                    y_train,
-                    X_validation,
+                y_pred_validation, score_validation = cached_static_distance_predictions(
+                    feature_set_name=selected["feature_set"],
+                    target=target,
+                    stage_name="validation",
+                    X_reference=X_train,
+                    y_reference=y_train,
+                    X_query=X_validation,
                     k=selected["k"],
                     vote_threshold=selected["vote_threshold"],
                     candidate_spacing=selected["candidate_spacing"],
                     mode=distance_mode,
-                    query_batch_size=query_batch_size,
-                    reference_chunk_size=reference_chunk_size,
-                    max_workers=resolved_max_workers,
-                    distance_device=distance_backend.resolved_device,
                 )
                 validation_prediction_frame = _prediction_frame(
                     validation_frame,
@@ -2192,18 +2565,17 @@ def train_lorentzian_suite(
                     ("test_primary", X_train_validation, y_train_validation, "static_train_plus_validation"),
                     ("test_train_only", X_train, y_train, "static_train_only"),
                 ):
-                    y_pred_test, score_test = _static_distance_predictions(
-                        reference_X,
-                        reference_y,
-                        X_test,
+                    y_pred_test, score_test = cached_static_distance_predictions(
+                        feature_set_name=selected["feature_set"],
+                        target=target,
+                        stage_name=stage_name,
+                        X_reference=reference_X,
+                        y_reference=reference_y,
+                        X_query=X_test,
                         k=selected["k"],
                         vote_threshold=selected["vote_threshold"],
                         candidate_spacing=selected["candidate_spacing"],
                         mode=distance_mode,
-                        query_batch_size=query_batch_size,
-                        reference_chunk_size=reference_chunk_size,
-                        max_workers=resolved_max_workers,
-                        distance_device=distance_backend.resolved_device,
                     )
                     test_prediction_frame = _prediction_frame(
                         test_frame,
@@ -2592,19 +2964,16 @@ def train_lorentzian_suite(
 
             if model_name == "manhattan_knn":
                 distance_mode = "manhattan"
-                y_pred_train, score_train = _walkforward_distance_predictions(
-                    X_train,
-                    y_train,
+                y_pred_train, score_train = cached_walkforward_distance_predictions(
+                    feature_set_name=selected["feature_set"],
+                    target=target,
+                    X=X_train,
+                    y=y_train,
                     eval_positions=lorentzian_train_positions,
                     k=selected["k"],
                     vote_threshold=selected["vote_threshold"],
                     candidate_spacing=selected["candidate_spacing"],
                     mode=distance_mode,
-                    query_batch_size=query_batch_size,
-                    reference_chunk_size=reference_chunk_size,
-                    max_workers=resolved_max_workers,
-                    distance_device=distance_backend.resolved_device,
-                    quiet=quiet,
                 )
                 train_eval_frame = train_frame.iloc[lorentzian_train_positions].reset_index(drop=True)
                 prediction_frame = _prediction_frame(
@@ -2642,18 +3011,17 @@ def train_lorentzian_suite(
                 return_rows.extend(grouped_returns)
                 segment_rows.extend(grouped_segments)
 
-                y_pred_validation, score_validation = _static_distance_predictions(
-                    X_train,
-                    y_train,
-                    X_validation,
+                y_pred_validation, score_validation = cached_static_distance_predictions(
+                    feature_set_name=selected["feature_set"],
+                    target=target,
+                    stage_name="validation",
+                    X_reference=X_train,
+                    y_reference=y_train,
+                    X_query=X_validation,
                     k=selected["k"],
                     vote_threshold=selected["vote_threshold"],
                     candidate_spacing=selected["candidate_spacing"],
                     mode=distance_mode,
-                    query_batch_size=query_batch_size,
-                    reference_chunk_size=reference_chunk_size,
-                    max_workers=resolved_max_workers,
-                    distance_device=distance_backend.resolved_device,
                 )
                 validation_prediction_frame = _prediction_frame(
                     validation_frame,
@@ -2694,18 +3062,17 @@ def train_lorentzian_suite(
                     ("test_primary", X_train_validation, y_train_validation, "static_train_plus_validation"),
                     ("test_train_only", X_train, y_train, "static_train_only"),
                 ):
-                    y_pred_test, score_test = _static_distance_predictions(
-                        reference_X,
-                        reference_y,
-                        X_test,
+                    y_pred_test, score_test = cached_static_distance_predictions(
+                        feature_set_name=selected["feature_set"],
+                        target=target,
+                        stage_name=stage_name,
+                        X_reference=reference_X,
+                        y_reference=reference_y,
+                        X_query=X_test,
                         k=selected["k"],
                         vote_threshold=selected["vote_threshold"],
                         candidate_spacing=selected["candidate_spacing"],
                         mode=distance_mode,
-                        query_batch_size=query_batch_size,
-                        reference_chunk_size=reference_chunk_size,
-                        max_workers=resolved_max_workers,
-                        distance_device=distance_backend.resolved_device,
                     )
                     prediction_frame = _prediction_frame(
                         test_frame,
@@ -2791,18 +3158,17 @@ def train_lorentzian_suite(
                     "static_train_only",
                 ),
             ):
-                y_pred_ablation, score_ablation = _static_distance_predictions(
-                    reference_X,
-                    reference_y,
-                    query_X,
+                y_pred_ablation, score_ablation = cached_static_distance_predictions(
+                    feature_set_name=ablation_feature_set_name,
+                    target=target,
+                    stage_name=f"ablation_{stage_name}",
+                    X_reference=reference_X,
+                    y_reference=reference_y,
+                    X_query=query_X,
                     k=selected["k"],
                     vote_threshold=selected["vote_threshold"],
                     candidate_spacing=selected["candidate_spacing"],
                     mode="lorentzian",
-                    query_batch_size=query_batch_size,
-                    reference_chunk_size=reference_chunk_size,
-                    max_workers=resolved_max_workers,
-                    distance_device=distance_backend.resolved_device,
                 )
                 prediction_frame = _prediction_frame(
                     query_frame,
