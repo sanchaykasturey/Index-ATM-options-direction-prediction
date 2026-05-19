@@ -1,0 +1,258 @@
+from __future__ import annotations
+
+import json
+import math
+import shutil
+import unittest
+from datetime import date
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from feature_dataset import (
+    FEATURE_MANIFEST_FILENAME,
+    FEATURES_FILENAME,
+    LABEL_THRESHOLDS_FILENAME,
+    assign_splits,
+    compute_calendar_expiry_features,
+    compute_cross_relation_features,
+    compute_labels,
+    compute_local_state_features,
+)
+from feature_dataset_v2 import (
+    REGIME_THRESHOLDS_FILENAME,
+    SPLIT_EXPORTS_DIRNAME,
+    build_feature_dataset_v2,
+    build_feature_manifest_v2,
+    compute_market_texture_features_v2,
+    compute_regime_features,
+    compute_zscore_features_v2,
+    verify_feature_dataset_v2,
+)
+from nifty_atm_pipeline import EXPECTED_MINUTES_PER_DAY
+from test_feature_dataset import (
+    _make_instrument_columns,
+    _make_synthetic_minutes,
+    make_synthetic_frame,
+)
+
+
+def _make_v2_feature_frame(
+    days: int = 2,
+    rows_per_day: int = 150,
+    trade_dates: list[date] | None = None,
+) -> pd.DataFrame:
+    effective_days = days if trade_dates is None else len(trade_dates)
+    df = make_synthetic_frame(days=effective_days, rows_per_day=rows_per_day)
+    if trade_dates is not None:
+        rebuilt_frames: list[pd.DataFrame] = []
+        for day_index, trade_date in enumerate(trade_dates):
+            start = day_index * rows_per_day
+            end = start + rows_per_day
+            day_frame = df.iloc[start:end].copy()
+            day_frame["DateTime"] = _make_synthetic_minutes(trade_date, n=rows_per_day)
+            day_frame["trade_date"] = trade_date.isoformat()
+            day_frame["minute_index"] = np.arange(rows_per_day, dtype=np.int64)
+            rebuilt_frames.append(day_frame)
+        df = pd.concat(rebuilt_frames, ignore_index=True)
+    df = compute_local_state_features(df)
+    df = compute_cross_relation_features(df)
+    df = compute_market_texture_features_v2(df)
+    df = compute_calendar_expiry_features(df)
+    df = assign_splits(df)
+    df, _ = compute_labels(df)
+    df, _ = compute_regime_features(df)
+    df = compute_zscore_features_v2(df)
+    return df
+
+
+def _write_indicator_day(
+    root: Path,
+    trade_date: date,
+    *,
+    idx_base: float,
+    call_base: float,
+    put_base: float,
+    dte: int,
+    weekday: int,
+) -> None:
+    day_dir = root / trade_date.isoformat()
+    day_dir.mkdir(parents=True, exist_ok=True)
+
+    minutes = _make_synthetic_minutes(trade_date, n=EXPECTED_MINUTES_PER_DAY)
+
+    def build_instrument_frame(prefix: str, base_price: float) -> pd.DataFrame:
+        prefixed = _make_instrument_columns(prefix, EXPECTED_MINUTES_PER_DAY, base_price)
+        renamed = {
+            column: column.removeprefix(f"{prefix}_")
+            for column in prefixed
+        }
+        frame = pd.DataFrame({"DateTime": minutes, **prefixed})
+        return frame.rename(columns=renamed)
+
+    nifty = build_instrument_frame("idx", idx_base)
+    call = build_instrument_frame("call", call_base)
+    put = build_instrument_frame("put", put_base)
+
+    call["Strike"] = 22000
+    call["DTE"] = dte
+    call["weekday"] = weekday
+    put["Strike"] = 22000
+    put["DTE"] = dte
+    put["weekday"] = weekday
+
+    nifty.to_csv(day_dir / "NIFTY.csv", index=False)
+    call.to_csv(day_dir / "ATM_CALL.csv", index=False)
+    put.to_csv(day_dir / "ATM_PUT.csv", index=False)
+
+
+class FeatureDatasetV2Tests(unittest.TestCase):
+    def test_v2_new_feature_formulas_exist(self) -> None:
+        df = make_synthetic_frame(days=1, rows_per_day=80)
+        df = compute_local_state_features(df)
+        df = compute_cross_relation_features(df)
+        df = compute_market_texture_features_v2(df)
+
+        row = 40
+        rv3 = df["idx_sqret_1"].iloc[row - 2 : row + 1].sum()
+        rv8 = df["idx_sqret_1"].iloc[row - 7 : row + 1].sum()
+        rv24 = df["idx_sqret_1"].iloc[row - 23 : row + 1].sum()
+        self.assertAlmostEqual(df.loc[row, "idx_log_rv_24"], math.log1p(rv24), places=10)
+        self.assertAlmostEqual(df.loc[row, "idx_rv_8_to_24"], rv8 / max(rv24, 1e-12), places=10)
+        self.assertAlmostEqual(df.loc[row, "idx_rv_3_to_24"], rv3 / max(rv24, 1e-12), places=10)
+        self.assertAlmostEqual(
+            df.loc[row, "call_minus_idx_rv_scale_slope"],
+            df.loc[row, "call_rv_scale_slope_3_8_24"] - df.loc[row, "idx_rv_scale_slope_3_8_24"],
+            places=10,
+        )
+        self.assertIn("idx_hurst_q2_1m_30", df.columns)
+        self.assertIn("idx_minus_call_bb9_pos_abs_delta_acf_mean_1_20", df.columns)
+
+    def test_v2_features_are_causal_with_future_perturbation(self) -> None:
+        df1 = make_synthetic_frame(days=2, rows_per_day=160)
+        df1 = compute_local_state_features(df1)
+        df1 = compute_cross_relation_features(df1)
+        df1 = compute_market_texture_features_v2(df1)
+
+        df2 = make_synthetic_frame(days=2, rows_per_day=160)
+        df2.loc[250, "idx_Close"] += 500.0
+        df2.loc[250, "call_Close"] += 50.0
+        df2 = compute_local_state_features(df2)
+        df2 = compute_cross_relation_features(df2)
+        df2 = compute_market_texture_features_v2(df2)
+
+        compare_until = 250
+        check_columns = [
+            "idx_rv_scale_slope_3_8_24",
+            "call_absret_acf_mean_1_8",
+            "put_log_rv3_roughness_20",
+            "idx_hurst_q2_1m_30",
+            "call_mfdfa_width_1m_30",
+            "idx_minus_call_bb9_pos_abs_delta_acf_mean_1_20",
+        ]
+        for column in check_columns:
+            pd.testing.assert_series_equal(
+                df1.loc[: compare_until - 1, column].reset_index(drop=True),
+                df2.loc[: compare_until - 1, column].reset_index(drop=True),
+                check_names=False,
+            )
+
+    def test_v2_regime_thresholds_are_train_only(self) -> None:
+        trade_dates = [date(2024, 3, 26), date(2025, 8, 14), date(2025, 12, 3)]
+        df1 = _make_v2_feature_frame(rows_per_day=120, trade_dates=trade_dates)
+        df1.loc[df1["split"] == "validation", "idx_rv_scale_slope_3_8_24"] += 100.0
+        df1.loc[df1["split"] == "test", "idx_rv_scale_slope_3_8_24"] -= 100.0
+        _, thresholds1 = compute_regime_features(df1.copy())
+
+        df2 = _make_v2_feature_frame(rows_per_day=120, trade_dates=trade_dates)
+        _, thresholds2 = compute_regime_features(df2.copy())
+
+        self.assertEqual(thresholds1["bucket_method"], thresholds2["bucket_method"])
+        for signal_name in ("roughness", "cluster", "multiscale"):
+            self.assertAlmostEqual(
+                thresholds1["signals"][signal_name]["q33"],
+                thresholds2["signals"][signal_name]["q33"],
+                places=10,
+            )
+            self.assertAlmostEqual(
+                thresholds1["signals"][signal_name]["q66"],
+                thresholds2["signals"][signal_name]["q66"],
+                places=10,
+            )
+
+    def test_v2_manifest_keeps_regime_features_out_of_default_columns(self) -> None:
+        df = _make_v2_feature_frame(days=1, rows_per_day=120)
+        manifest = build_feature_manifest_v2(df)
+        default_columns = set(manifest["default_model_feature_columns"])
+        self.assertIn("regime_features", manifest["feature_groups"])
+        for column in manifest["feature_groups"]["regime_features"]:
+            self.assertNotIn(column, default_columns)
+        self.assertIn("z_idx_hurst_q2_1m_30", default_columns)
+        self.assertIn("weekday_3", default_columns)
+
+
+class FeatureDatasetV2IntegrationTests(unittest.TestCase):
+    def test_build_and_verify_v2_on_synthetic_split_dataset(self) -> None:
+        input_root = Path(".test_tmp_v2_input").resolve()
+        output_root = Path(".test_tmp_v2_output").resolve()
+        shutil.rmtree(input_root, ignore_errors=True)
+        shutil.rmtree(output_root, ignore_errors=True)
+        try:
+            split_days = [
+                (date(2024, 3, 26), 22000.0, 150.0, 80.0, 2, 2),
+                (date(2025, 8, 14), 22100.0, 160.0, 85.0, 1, 4),
+                (date(2025, 12, 3), 22200.0, 170.0, 90.0, 0, 3),
+            ]
+            for trade_date, idx_base, call_base, put_base, dte, weekday in split_days:
+                _write_indicator_day(
+                    input_root,
+                    trade_date,
+                    idx_base=idx_base,
+                    call_base=call_base,
+                    put_base=put_base,
+                    dte=dte,
+                    weekday=weekday,
+                )
+
+            result = build_feature_dataset_v2(
+                input_root=input_root,
+                output_root=output_root,
+                expected_day_count=3,
+            )
+            self.assertEqual(result["summary"]["days"], 3)
+            self.assertEqual(result["summary"]["total_rows"], 3 * EXPECTED_MINUTES_PER_DAY)
+            self.assertEqual(result["verification_report"]["summary"]["issues_count"], 0)
+
+            report = verify_feature_dataset_v2(output_root=output_root, expected_day_count=3)
+            self.assertEqual(report["summary"]["issues_count"], 0)
+
+            manifest = json.loads((output_root / FEATURE_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+            self.assertIn("regime_features", manifest["feature_groups"])
+
+            thresholds = json.loads((output_root / LABEL_THRESHOLDS_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(thresholds["train_rows"], EXPECTED_MINUTES_PER_DAY)
+
+            regime_thresholds = json.loads((output_root / REGIME_THRESHOLDS_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(regime_thresholds["bucket_method"], "train_quantiles_33_66")
+
+            for split_name, expected_rows in (
+                ("train", EXPECTED_MINUTES_PER_DAY),
+                ("validation", EXPECTED_MINUTES_PER_DAY),
+                ("test", EXPECTED_MINUTES_PER_DAY),
+            ):
+                split_dir = output_root / SPLIT_EXPORTS_DIRNAME / split_name
+                split_frame = pd.read_csv(split_dir / FEATURES_FILENAME, dtype={"DateTime": "string"})
+                self.assertEqual(len(split_frame.index), expected_rows)
+                self.assertEqual(split_frame["split"].nunique(), 1)
+                self.assertEqual(split_frame["split"].iloc[0], split_name)
+                self.assertTrue((split_dir / FEATURE_MANIFEST_FILENAME).exists())
+                self.assertTrue((split_dir / LABEL_THRESHOLDS_FILENAME).exists())
+                self.assertTrue((split_dir / REGIME_THRESHOLDS_FILENAME).exists())
+        finally:
+            shutil.rmtree(input_root, ignore_errors=True)
+            shutil.rmtree(output_root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
