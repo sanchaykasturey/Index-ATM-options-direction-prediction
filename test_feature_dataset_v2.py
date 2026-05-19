@@ -23,6 +23,10 @@ from feature_dataset import (
 from feature_dataset_v2 import (
     REGIME_THRESHOLDS_FILENAME,
     SPLIT_EXPORTS_DIRNAME,
+    _mean_autocorr_raw,
+    _rolling_high_change_run_length,
+    _rolling_high_change_share_full_window,
+    _rolling_mean_autocorr_full_window,
     build_feature_dataset_v2,
     build_feature_manifest_v2,
     compute_market_texture_features_v2,
@@ -158,6 +162,79 @@ class FeatureDatasetV2Tests(unittest.TestCase):
                 check_names=False,
             )
 
+    def test_v2_warmup_rows_use_zero_fallbacks(self) -> None:
+        df = make_synthetic_frame(days=1, rows_per_day=80)
+        df = compute_local_state_features(df)
+        df = compute_cross_relation_features(df)
+        df = compute_market_texture_features_v2(df)
+
+        zero_ranges = {
+            "idx_log_rv_24": 22,
+            "idx_rv_3_to_24": 22,
+            "idx_rv_8_to_24": 22,
+            "idx_rv_scale_slope_3_8_24": 22,
+            "idx_absret_acf_mean_1_8": 28,
+            "idx_log_rv3_roughness_8": 8,
+            "idx_log_rv3_roughness_20": 20,
+            "idx_absret_mean3_roughness_24": 24,
+            "idx_hurst_q2_1m_30": 28,
+            "idx_dfa_alpha_1m_30": 28,
+            "call_minus_idx_rv_scale_slope": 22,
+            "call_minus_idx_hurst_q2_1m_30": 28,
+            "idx_minus_call_bb9_pos_abs_delta_acf_mean_1_20": 28,
+            "idx_minus_call_bb9_pos_high_change_share_20": 48,
+            "idx_minus_call_bb9_pos_high_change_run_length_20": 29,
+        }
+        for column, last_zero_index in zero_ranges.items():
+            self.assertTrue(
+                np.allclose(df.loc[:last_zero_index, column], 0.0),
+                f"{column} should be zero through row {last_zero_index}",
+            )
+
+    def test_high_change_features_use_prior_history_thresholds(self) -> None:
+        values = np.asarray([1.0, 2.0, 3.0, 4.0, 10.0, 9.0, 8.0, 7.0, 6.0, 5.0], dtype=np.float64)
+        share = _rolling_high_change_share_full_window(
+            values,
+            history_window=4,
+            share_window=3,
+        )
+        run_length = _rolling_high_change_run_length(
+            values,
+            history_window=4,
+            cap=3,
+        )
+
+        np.testing.assert_allclose(
+            share,
+            np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0 / 3.0, 1.0 / 3.0, 0.0, 0.0]),
+        )
+        np.testing.assert_allclose(
+            run_length,
+            np.asarray([0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0]),
+        )
+
+    def test_vectorized_autocorr_matches_scalar_for_low_variance_window(self) -> None:
+        values = np.asarray(
+            [1.0e-8, 4.0e-8, 1.5e-8, 5.0e-8, 2.0e-8, 6.0e-8],
+            dtype=np.float64,
+        )
+        expected = _mean_autocorr_raw(values, max_lag=2)
+        actual = _rolling_mean_autocorr_full_window(values, max_lag=2, window=6)[5]
+        self.assertNotEqual(expected, 0.0)
+        self.assertAlmostEqual(actual, expected, places=12)
+
+    def test_v2_regime_rows_are_neutral_until_full_history(self) -> None:
+        trade_dates = [date(2024, 3, 26), date(2025, 8, 14), date(2025, 12, 3)]
+        df = _make_v2_feature_frame(rows_per_day=120, trade_dates=trade_dates)
+        warmup = df.loc[df["minute_index"] <= 28]
+        for column in (
+            "regime_roughness_bucket",
+            "regime_cluster_bucket",
+            "regime_multiscale_bucket",
+            "regime_code",
+        ):
+            self.assertTrue((warmup[column] == 0).all(), f"{column} should be neutral in warmup rows")
+
     def test_v2_regime_thresholds_are_train_only(self) -> None:
         trade_dates = [date(2024, 3, 26), date(2025, 8, 14), date(2025, 12, 3)]
         df1 = _make_v2_feature_frame(rows_per_day=120, trade_dates=trade_dates)
@@ -178,6 +255,55 @@ class FeatureDatasetV2Tests(unittest.TestCase):
             self.assertAlmostEqual(
                 thresholds1["signals"][signal_name]["q66"],
                 thresholds2["signals"][signal_name]["q66"],
+                places=10,
+            )
+
+    def test_v2_regime_thresholds_ignore_train_warmup_rows(self) -> None:
+        trade_dates = [date(2024, 3, 26), date(2025, 8, 14), date(2025, 12, 3)]
+        base = make_synthetic_frame(days=len(trade_dates), rows_per_day=120)
+        rebuilt_frames: list[pd.DataFrame] = []
+        for day_index, trade_date in enumerate(trade_dates):
+            start = day_index * 120
+            end = start + 120
+            day_frame = base.iloc[start:end].copy()
+            day_frame["DateTime"] = _make_synthetic_minutes(trade_date, n=120)
+            day_frame["trade_date"] = trade_date.isoformat()
+            day_frame["minute_index"] = np.arange(120, dtype=np.int64)
+            rebuilt_frames.append(day_frame)
+        df = pd.concat(rebuilt_frames, ignore_index=True)
+        df = compute_local_state_features(df)
+        df = compute_cross_relation_features(df)
+        df = compute_market_texture_features_v2(df)
+        df = compute_calendar_expiry_features(df)
+        df = assign_splits(df)
+        df, _ = compute_labels(df)
+
+        df_with_corruption = df.copy()
+        warmup_mask = (df_with_corruption["split"] == "train") & (df_with_corruption["minute_index"] < 29)
+        for column in (
+            "idx_log_rv3_roughness_20",
+            "call_log_rv3_roughness_20",
+            "put_log_rv3_roughness_20",
+            "idx_absret_acf_mean_1_8",
+            "call_absret_acf_mean_1_8",
+            "put_absret_acf_mean_1_8",
+            "idx_rv_scale_slope_3_8_24",
+            "call_rv_scale_slope_3_8_24",
+            "put_rv_scale_slope_3_8_24",
+        ):
+            df_with_corruption.loc[warmup_mask, column] = 999999.0
+
+        _, corrupted_thresholds = compute_regime_features(df_with_corruption.copy())
+        _, baseline_thresholds = compute_regime_features(df.copy())
+        for signal_name in ("roughness", "cluster", "multiscale"):
+            self.assertAlmostEqual(
+                corrupted_thresholds["signals"][signal_name]["q33"],
+                baseline_thresholds["signals"][signal_name]["q33"],
+                places=10,
+            )
+            self.assertAlmostEqual(
+                corrupted_thresholds["signals"][signal_name]["q66"],
+                baseline_thresholds["signals"][signal_name]["q66"],
                 places=10,
             )
 
@@ -249,6 +375,34 @@ class FeatureDatasetV2IntegrationTests(unittest.TestCase):
                 self.assertTrue((split_dir / FEATURE_MANIFEST_FILENAME).exists())
                 self.assertTrue((split_dir / LABEL_THRESHOLDS_FILENAME).exists())
                 self.assertTrue((split_dir / REGIME_THRESHOLDS_FILENAME).exists())
+
+            first_day = output_root / "2024-03-26" / FEATURES_FILENAME
+            corrupted = pd.read_csv(first_day, dtype={"DateTime": "string"})
+            corrupted.loc[5, "idx_rv_3_to_24"] = 1.0
+            corrupted.to_csv(first_day, index=False)
+            corrupted_report = verify_feature_dataset_v2(output_root=output_root, expected_day_count=3)
+            self.assertTrue(
+                any("idx_rv_3_to_24 warmup rows 0..22 are not all zero" in issue for issue in corrupted_report["issues"])
+            )
+
+            for day_dir in output_root.iterdir():
+                if not day_dir.is_dir() or not day_dir.name[:4].isdigit():
+                    continue
+                feature_path = day_dir / FEATURES_FILENAME
+                day_frame = pd.read_csv(feature_path, dtype={"DateTime": "string"})
+                day_frame.loc[
+                    day_frame["minute_index"] >= 49,
+                    "idx_minus_call_bb9_pos_high_change_share_20",
+                ] = 0.25
+                day_frame.to_csv(feature_path, index=False)
+            degenerate_report = verify_feature_dataset_v2(output_root=output_root, expected_day_count=3)
+            self.assertTrue(
+                any(
+                    "idx_minus_call_bb9_pos_high_change_share_20: post-warmup values are stuck at 0.25, indicating same-window thresholding"
+                    in issue
+                    for issue in degenerate_report["issues"]
+                )
+            )
         finally:
             shutil.rmtree(input_root, ignore_errors=True)
             shutil.rmtree(output_root, ignore_errors=True)

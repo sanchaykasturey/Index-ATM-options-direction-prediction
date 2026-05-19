@@ -29,7 +29,6 @@ from feature_dataset import (
     _get_label_columns,
     _get_local_state_feature_names,
     _get_market_texture_feature_names as _get_v1_market_texture_feature_names,
-    _highvol_share_raw,
     _roughness_raw,
     _run_length_from_mask,
     _split_for_date,
@@ -62,6 +61,18 @@ _ACF_WINDOW = 30
 _GHE_LAGS = (1, 2, 4, 8)
 _DFA_SCALES = (5, 10, 15)
 _CSV_FLOAT_DECIMALS = 10
+_RV3_FIRST_VALID_INDEX = 2
+_RV24_FIRST_VALID_INDEX = 23
+_FRACTAL_FIRST_VALID_INDEX = 29
+_ROUGHNESS8_ON_RV3_FIRST_VALID_INDEX = _RV3_FIRST_VALID_INDEX + 8 - 1
+_ROUGHNESS20_ON_RV3_FIRST_VALID_INDEX = _RV3_FIRST_VALID_INDEX + 20 - 1
+_ROUGHNESS24_ON_ABSRET_MEAN3_FIRST_VALID_INDEX = _RV3_FIRST_VALID_INDEX + 24 - 1
+_RELATIONAL_HIGH_CHANGE_HISTORY_WINDOW = 30
+_RELATIONAL_HIGH_CHANGE_SHARE_WINDOW = 20
+_RELATIONAL_HIGH_CHANGE_EVENT_FIRST_VALID_INDEX = _RELATIONAL_HIGH_CHANGE_HISTORY_WINDOW
+_RELATIONAL_HIGH_CHANGE_SHARE_FIRST_VALID_INDEX = (
+    _RELATIONAL_HIGH_CHANGE_EVENT_FIRST_VALID_INDEX + _RELATIONAL_HIGH_CHANGE_SHARE_WINDOW - 1
+)
 _SCALE_LOG_X = np.log(np.asarray(_SHORT_RV_WINDOWS, dtype=np.float64))
 _SCALE_LOG_X_CENTERED = _SCALE_LOG_X - _SCALE_LOG_X.mean()
 _SCALE_LOG_X_DENOM = float(np.sum(_SCALE_LOG_X_CENTERED ** 2))
@@ -269,14 +280,54 @@ def _rolling_mean_full_window(values: np.ndarray, window: int) -> np.ndarray:
     return result
 
 
-def _rolling_highvol_share_full_window(values: np.ndarray, window: int) -> np.ndarray:
-    result = np.zeros(values.shape[0], dtype=np.float64)
-    if values.shape[0] < window:
-        return result
-    windows = sliding_window_view(values, window_shape=window)
-    q75 = np.percentile(windows, 75, axis=1)
-    result[window - 1 :] = (windows > q75[:, None]).mean(axis=1)
-    return result
+def _prior_rolling_quantile(
+    values: np.ndarray,
+    *,
+    history_window: int,
+    quantile: float,
+) -> np.ndarray:
+    thresholds = np.full(values.shape[0], np.nan, dtype=np.float64)
+    if values.shape[0] <= history_window:
+        return thresholds
+    history_windows = sliding_window_view(values, window_shape=history_window)
+    thresholds[history_window:] = np.quantile(history_windows[:-1], quantile, axis=1)
+    return thresholds
+
+
+def _high_change_mask_from_prior_history(
+    values: np.ndarray,
+    *,
+    history_window: int,
+    quantile: float = 0.75,
+) -> np.ndarray:
+    value_array = np.asarray(values, dtype=np.float64)
+    thresholds = _prior_rolling_quantile(
+        value_array,
+        history_window=history_window,
+        quantile=quantile,
+    )
+    mask = np.zeros(thresholds.shape[0], dtype=bool)
+    valid = np.isfinite(thresholds)
+    if np.any(valid):
+        mask[valid] = value_array[valid] > thresholds[valid]
+    return mask
+
+
+def _rolling_high_change_share_full_window(
+    values: np.ndarray,
+    *,
+    history_window: int,
+    share_window: int,
+) -> np.ndarray:
+    high_change_mask = _high_change_mask_from_prior_history(
+        values,
+        history_window=history_window,
+    )
+    share = _rolling_mean_full_window(high_change_mask.astype(np.float64), share_window)
+    return _zero_before_first_valid(
+        share,
+        history_window + share_window - 1,
+    )
 
 
 def _rolling_top3_share_full_window(values: np.ndarray, window: int) -> np.ndarray:
@@ -307,21 +358,25 @@ def _rolling_roughness_full_window(values: np.ndarray, window: int) -> np.ndarra
     return result
 
 
-def _rolling_run_length_full_window(values: np.ndarray, window: int) -> np.ndarray:
-    result = np.zeros(values.shape[0], dtype=np.float64)
-    if values.shape[0] < window:
-        return result
-    windows = sliding_window_view(values, window_shape=window)
-    q75 = np.quantile(windows, 0.75, axis=1)
-    mask = values[window - 1 :] > q75
-    current = 0
-    for idx, active in enumerate(mask, start=window - 1):
-        if active:
-            current += 1
-        else:
-            current = 0
-        result[idx] = min(current, 20)
-    return result
+def _rolling_high_change_run_length(
+    values: np.ndarray,
+    *,
+    history_window: int,
+    cap: int,
+) -> np.ndarray:
+    high_change_mask = _high_change_mask_from_prior_history(
+        values,
+        history_window=history_window,
+    )
+    run_lengths = np.minimum(_run_length_from_mask(high_change_mask), cap).astype(np.float64)
+    return _zero_before_first_valid(run_lengths, history_window)
+
+
+def _zero_before_first_valid(values: np.ndarray, first_valid_index: int) -> np.ndarray:
+    masked = np.asarray(values, dtype=np.float64).copy()
+    if first_valid_index > 0:
+        masked[:first_valid_index] = 0.0
+    return masked
 
 
 def _rowwise_linear_slope(x: np.ndarray, y: np.ndarray, valid: np.ndarray) -> np.ndarray:
@@ -370,7 +425,8 @@ def _rolling_mean_autocorr_full_window(
         right_std = np.sqrt(np.mean(right_centered ** 2, axis=1))
         denom = left_std * right_std
         cov = np.mean(left_centered * right_centered, axis=1)
-        corr = np.divide(cov, denom, out=np.zeros_like(cov), where=denom > EPS)
+        valid = (left_std > EPS) & (right_std > EPS)
+        corr = np.divide(cov, denom, out=np.zeros_like(cov), where=valid)
         corr[~np.isfinite(corr)] = 0.0
         lag_corrs.append(corr)
 
@@ -443,6 +499,10 @@ def _rolling_dfa_alpha_full_window(values: np.ndarray) -> np.ndarray:
 
 
 def _compute_regime_thresholds(train_frame: pd.DataFrame) -> dict[str, Any]:
+    if "minute_index" in train_frame.columns:
+        train_frame = train_frame.loc[
+            train_frame["minute_index"].to_numpy(dtype=np.int64) >= _FRACTAL_FIRST_VALID_INDEX
+        ].copy()
     regime_signals = _regime_signal_series(train_frame)
     roughness_signal = regime_signals["roughness"].to_numpy(dtype=np.float64)
     cluster_signal = regime_signals["cluster"].to_numpy(dtype=np.float64)
@@ -528,13 +588,22 @@ def compute_market_texture_features_v2(df: pd.DataFrame) -> pd.DataFrame:
             rv_3 = _rolling_sum_full_window(sqret, 3)
             rv_8 = _rolling_sum_full_window(sqret, 8)
             rv_24 = _rolling_sum_full_window(sqret, 24)
-            log_rv24 = np.log1p(rv_24)
-            rv_8_to_24 = rv_8 / np.maximum(rv_24, EPS)
-            rv_3_to_24 = rv_3 / np.maximum(rv_24, EPS)
-            rv_scale_slope = _vectorized_scale_slope(
-                pd.Series(rv_3),
-                pd.Series(rv_8),
-                pd.Series(rv_24),
+            log_rv24 = _zero_before_first_valid(np.log1p(rv_24), _RV24_FIRST_VALID_INDEX)
+            rv_8_to_24 = _zero_before_first_valid(
+                rv_8 / np.maximum(rv_24, EPS),
+                _RV24_FIRST_VALID_INDEX,
+            )
+            rv_3_to_24 = _zero_before_first_valid(
+                rv_3 / np.maximum(rv_24, EPS),
+                _RV24_FIRST_VALID_INDEX,
+            )
+            rv_scale_slope = _zero_before_first_valid(
+                _vectorized_scale_slope(
+                    pd.Series(rv_3),
+                    pd.Series(rv_8),
+                    pd.Series(rv_24),
+                ),
+                _RV24_FIRST_VALID_INDEX,
             )
 
             absret_acf_5 = _rolling_mean_autocorr_full_window(absret, max_lag=5)
@@ -544,16 +613,37 @@ def compute_market_texture_features_v2(df: pd.DataFrame) -> pd.DataFrame:
 
             log_rv3 = np.log1p(rv_3)
             absret_mean3 = _rolling_mean_full_window(absret, 3)
-            log_rv3_roughness_8 = _rolling_roughness_full_window(log_rv3, 8)
-            log_rv3_roughness_20 = _rolling_roughness_full_window(log_rv3, 20)
-            absret_mean3_roughness_24 = _rolling_roughness_full_window(absret_mean3, 24)
+            log_rv3_roughness_8 = _zero_before_first_valid(
+                _rolling_roughness_full_window(log_rv3, 8),
+                _ROUGHNESS8_ON_RV3_FIRST_VALID_INDEX,
+            )
+            log_rv3_roughness_20 = _zero_before_first_valid(
+                _rolling_roughness_full_window(log_rv3, 20),
+                _ROUGHNESS20_ON_RV3_FIRST_VALID_INDEX,
+            )
+            absret_mean3_roughness_24 = _zero_before_first_valid(
+                _rolling_roughness_full_window(absret_mean3, 24),
+                _ROUGHNESS24_ON_ABSRET_MEAN3_FIRST_VALID_INDEX,
+            )
 
-            hurst_q1 = _rolling_generalized_hurst_full_window(log_price, q=1)
-            hurst_q2 = _rolling_generalized_hurst_full_window(log_price, q=2)
-            hurst_q3 = _rolling_generalized_hurst_full_window(log_price, q=3)
+            hurst_q1 = _zero_before_first_valid(
+                _rolling_generalized_hurst_full_window(log_price, q=1),
+                _FRACTAL_FIRST_VALID_INDEX,
+            )
+            hurst_q2 = _zero_before_first_valid(
+                _rolling_generalized_hurst_full_window(log_price, q=2),
+                _FRACTAL_FIRST_VALID_INDEX,
+            )
+            hurst_q3 = _zero_before_first_valid(
+                _rolling_generalized_hurst_full_window(log_price, q=3),
+                _FRACTAL_FIRST_VALID_INDEX,
+            )
             delta_h_q1_q2 = hurst_q1 - hurst_q2
             delta_h_q1_q3 = hurst_q1 - hurst_q3
-            dfa_alpha = _rolling_dfa_alpha_full_window(logret)
+            dfa_alpha = _zero_before_first_valid(
+                _rolling_dfa_alpha_full_window(logret),
+                _FRACTAL_FIRST_VALID_INDEX,
+            )
             mfdfa_width = np.maximum.reduce([hurst_q1, hurst_q2, hurst_q3]) - np.minimum.reduce(
                 [hurst_q1, hurst_q2, hurst_q3]
             )
@@ -601,7 +691,11 @@ def compute_market_texture_features_v2(df: pd.DataFrame) -> pd.DataFrame:
             assign_column(
                 f"{relation_column}_high_change_share_20",
                 day_index,
-                _rolling_highvol_share_full_window(abs_delta, 20),
+                _rolling_high_change_share_full_window(
+                    abs_delta,
+                    history_window=_RELATIONAL_HIGH_CHANGE_HISTORY_WINDOW,
+                    share_window=_RELATIONAL_HIGH_CHANGE_SHARE_WINDOW,
+                ),
             )
             assign_column(
                 f"{relation_column}_top3_abs_delta_share_20",
@@ -611,7 +705,11 @@ def compute_market_texture_features_v2(df: pd.DataFrame) -> pd.DataFrame:
             assign_column(
                 f"{relation_column}_high_change_run_length_20",
                 day_index,
-                _rolling_run_length_full_window(abs_delta, 20),
+                _rolling_high_change_run_length(
+                    abs_delta,
+                    history_window=_RELATIONAL_HIGH_CHANGE_HISTORY_WINDOW,
+                    cap=_RELATIONAL_HIGH_CHANGE_SHARE_WINDOW,
+                ),
             )
 
     for name, values in new_columns.items():
@@ -691,22 +789,29 @@ def compute_regime_features(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, A
     train_frame = df.loc[df["split"] == "train"].copy()
     thresholds = _compute_regime_thresholds(train_frame)
     signals = _regime_signal_series(df)
+    valid_regime_rows = df["minute_index"].to_numpy(dtype=np.int64) >= _FRACTAL_FIRST_VALID_INDEX
 
-    df["regime_roughness_bucket"] = _bucketize_signal(
+    regime_roughness_bucket = _bucketize_signal(
         signals["roughness"],
         q33=float(thresholds["signals"]["roughness"]["q33"]),
         q66=float(thresholds["signals"]["roughness"]["q66"]),
     )
-    df["regime_cluster_bucket"] = _bucketize_signal(
+    regime_cluster_bucket = _bucketize_signal(
         signals["cluster"],
         q33=float(thresholds["signals"]["cluster"]["q33"]),
         q66=float(thresholds["signals"]["cluster"]["q66"]),
     )
-    df["regime_multiscale_bucket"] = _bucketize_signal(
+    regime_multiscale_bucket = _bucketize_signal(
         signals["multiscale"],
         q33=float(thresholds["signals"]["multiscale"]["q33"]),
         q66=float(thresholds["signals"]["multiscale"]["q66"]),
     )
+    regime_roughness_bucket[~valid_regime_rows] = 0
+    regime_cluster_bucket[~valid_regime_rows] = 0
+    regime_multiscale_bucket[~valid_regime_rows] = 0
+    df["regime_roughness_bucket"] = regime_roughness_bucket
+    df["regime_cluster_bucket"] = regime_cluster_bucket
+    df["regime_multiscale_bucket"] = regime_multiscale_bucket
     df["regime_code"] = (
         df["regime_roughness_bucket"].astype(np.int64) * 9
         + df["regime_cluster_bucket"].astype(np.int64) * 3
@@ -776,6 +881,69 @@ def _get_v2_regime_feature_names() -> list[str]:
         "regime_multiscale_bucket",
         "regime_code",
     ]
+
+
+def _get_v2_zero_warmup_specs() -> list[tuple[str, int]]:
+    specs: list[tuple[str, int]] = []
+    for instrument in INSTRUMENTS:
+        specs.extend(
+            [
+                (f"{instrument}_log_rv_24", _RV24_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_rv_8_to_24", _RV24_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_rv_3_to_24", _RV24_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_rv_scale_slope_3_8_24", _RV24_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_absret_acf_mean_1_5", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_absret_acf_mean_1_8", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_sqret_acf_mean_1_5", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_sqret_acf_mean_1_8", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_log_rv3_roughness_8", _ROUGHNESS8_ON_RV3_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_log_rv3_roughness_20", _ROUGHNESS20_ON_RV3_FIRST_VALID_INDEX - 1),
+                (
+                    f"{instrument}_absret_mean3_roughness_24",
+                    _ROUGHNESS24_ON_ABSRET_MEAN3_FIRST_VALID_INDEX - 1,
+                ),
+                (f"{instrument}_hurst_q1_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_hurst_q2_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_hurst_q3_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_delta_h_q1_q2_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_delta_h_q1_q3_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_dfa_alpha_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_mfdfa_width_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+            ]
+        )
+
+    specs.extend(
+        [
+            ("call_minus_idx_rv_scale_slope", _RV24_FIRST_VALID_INDEX - 1),
+            ("put_minus_idx_rv_scale_slope", _RV24_FIRST_VALID_INDEX - 1),
+            ("call_minus_put_rv_scale_slope", _RV24_FIRST_VALID_INDEX - 1),
+            ("call_minus_idx_hurst_q2_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+            ("put_minus_idx_hurst_q2_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+            ("call_minus_put_hurst_q2_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+            ("call_minus_put_delta_h_q1_q3_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+            ("option_avg_hurst_q2_minus_idx", _FRACTAL_FIRST_VALID_INDEX - 1),
+            ("option_mfdfa_width_imbalance", _FRACTAL_FIRST_VALID_INDEX - 1),
+        ]
+    )
+
+    for relation_column in RELATION_COLS_FOR_INSTABILITY:
+        specs.extend(
+            [
+                (f"{relation_column}_abs_delta_acf_mean_1_5", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{relation_column}_abs_delta_acf_mean_1_8", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{relation_column}_abs_delta_acf_mean_1_20", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (
+                    f"{relation_column}_high_change_share_20",
+                    _RELATIONAL_HIGH_CHANGE_SHARE_FIRST_VALID_INDEX - 1,
+                ),
+                (
+                    f"{relation_column}_high_change_run_length_20",
+                    _RELATIONAL_HIGH_CHANGE_EVENT_FIRST_VALID_INDEX - 1,
+                ),
+                (f"{relation_column}_top3_abs_delta_share_20", 18),
+            ]
+        )
+    return specs
 
 
 def _get_all_engineered_numeric_cols_v2() -> list[str]:
@@ -1138,6 +1306,26 @@ def verify_feature_dataset_v2(
                 if float(df.loc[0, first_row_column]) != 0.0:
                     issues.append(f"{day_dir.name}: {first_row_column} first row != 0")
 
+        for column, last_insufficient_index in _get_v2_zero_warmup_specs():
+            if column not in df.columns:
+                continue
+            warmup_values = pd.to_numeric(
+                df.loc[:last_insufficient_index, column],
+                errors="coerce",
+            )
+            if not np.allclose(warmup_values.to_numpy(dtype=np.float64), 0.0, atol=1e-12):
+                issues.append(
+                    f"{day_dir.name}: {column} warmup rows 0..{last_insufficient_index} are not all zero"
+                )
+
+        for regime_column in _get_v2_regime_feature_names():
+            if regime_column not in df.columns:
+                continue
+            if not pd.to_numeric(df.loc[: _FRACTAL_FIRST_VALID_INDEX - 1, regime_column], errors="coerce").eq(0).all():
+                issues.append(
+                    f"{day_dir.name}: {regime_column} warmup rows 0..{_FRACTAL_FIRST_VALID_INDEX - 1} are not neutral"
+                )
+
         for left, right, prefix in TEXTURE_PAIRS:
             if not np.allclose(
                 df[f"{prefix}_log_rv20"],
@@ -1273,6 +1461,10 @@ def verify_feature_dataset_v2(
             q33=float(regime_thresholds["signals"]["multiscale"]["q33"]),
             q66=float(regime_thresholds["signals"]["multiscale"]["q66"]),
         )
+        valid_regime_rows = combined["minute_index"].to_numpy(dtype=np.int64) >= _FRACTAL_FIRST_VALID_INDEX
+        expected_roughness_bucket[~valid_regime_rows] = 0
+        expected_cluster_bucket[~valid_regime_rows] = 0
+        expected_multiscale_bucket[~valid_regime_rows] = 0
         if not np.array_equal(
             combined["regime_roughness_bucket"].to_numpy(dtype=np.int64),
             expected_roughness_bucket,
@@ -1288,6 +1480,23 @@ def verify_feature_dataset_v2(
             expected_multiscale_bucket,
         ):
             issues.append("regime buckets: multiscale bucket assignment mismatch")
+        for relation_column in RELATION_COLS_FOR_INSTABILITY:
+            share_column = f"{relation_column}_high_change_share_20"
+            if share_column not in combined.columns:
+                continue
+            post_warmup = pd.to_numeric(
+                combined.loc[
+                    combined["minute_index"] >= _RELATIONAL_HIGH_CHANGE_SHARE_FIRST_VALID_INDEX,
+                    share_column,
+                ],
+                errors="coerce",
+            ).round(_CSV_FLOAT_DECIMALS)
+            if post_warmup.nunique(dropna=False) == 1 and post_warmup.shape[0] > 0:
+                constant_value = float(post_warmup.iloc[0])
+                if math.isclose(constant_value, 0.25, abs_tol=1e-12):
+                    issues.append(
+                        f"{share_column}: post-warmup values are stuck at 0.25, indicating same-window thresholding"
+                    )
 
     split_export_root = output_root / SPLIT_EXPORTS_DIRNAME
     if not split_export_root.exists():
