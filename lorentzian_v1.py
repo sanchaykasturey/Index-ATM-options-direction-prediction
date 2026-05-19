@@ -680,6 +680,29 @@ def _distance_chunk_cuda(
     raise ValueError(f"Unsupported distance mode: {mode}")
 
 
+def _regime_penalty_chunk(
+    query_regime_chunk: np.ndarray | None,
+    reference_regime_chunk: np.ndarray | None,
+) -> np.ndarray | None:
+    if query_regime_chunk is None or reference_regime_chunk is None:
+        return None
+    delta = np.abs(
+        query_regime_chunk[:, np.newaxis, :] - reference_regime_chunk[np.newaxis, :, :]
+    ).astype(np.float32, copy=False)
+    return delta.sum(axis=2, dtype=np.float64) / float(2 * query_regime_chunk.shape[1])
+
+
+def _regime_penalty_chunk_cuda(
+    cp: Any,
+    query_regime_chunk: Any | None,
+    reference_regime_chunk: Any | None,
+) -> Any | None:
+    if query_regime_chunk is None or reference_regime_chunk is None:
+        return None
+    delta = cp.abs(query_regime_chunk[:, cp.newaxis, :] - reference_regime_chunk[cp.newaxis, :, :])
+    return delta.sum(axis=2, dtype=cp.float64) / float(2 * int(query_regime_chunk.shape[1]))
+
+
 def _update_topk(
     best_distances: np.ndarray,
     best_indices: np.ndarray,
@@ -740,6 +763,9 @@ def _batched_topk_neighbors_cuda(
     query_batch_size: int,
     reference_chunk_size: int,
     query_reference_limits: np.ndarray | None = None,
+    query_regime_matrix: np.ndarray | None = None,
+    reference_regime_matrix: np.ndarray | None = None,
+    regime_lambda: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     if reference_matrix.shape[0] == 0:
         empty_indices = np.full((query_matrix.shape[0], 0), -1, dtype=np.int64)
@@ -749,6 +775,11 @@ def _batched_topk_neighbors_cuda(
     cp = _load_cupy()
     reference_gpu = cp.asarray(reference_matrix, dtype=cp.float32)
     reference_indices_gpu = cp.asarray(reference_indices, dtype=cp.int64)
+    reference_regime_gpu = (
+        cp.asarray(reference_regime_matrix, dtype=cp.float32)
+        if reference_regime_matrix is not None and regime_lambda > 0.0
+        else None
+    )
     limits_gpu = (
         cp.asarray(query_reference_limits, dtype=cp.int64)
         if query_reference_limits is not None
@@ -761,6 +792,11 @@ def _batched_topk_neighbors_cuda(
     for query_start in range(0, query_matrix.shape[0], query_batch_size):
         query_end = min(query_start + query_batch_size, query_matrix.shape[0])
         query_chunk = cp.asarray(query_matrix[query_start:query_end], dtype=cp.float32)
+        query_regime_chunk = (
+            cp.asarray(query_regime_matrix[query_start:query_end], dtype=cp.float32)
+            if query_regime_matrix is not None and reference_regime_gpu is not None and regime_lambda > 0.0
+            else None
+        )
         query_limits = limits_gpu[query_start:query_end] if limits_gpu is not None else None
         best_distances = cp.full((query_chunk.shape[0], effective_k), cp.inf, dtype=cp.float64)
         best_indices = cp.full((query_chunk.shape[0], effective_k), -1, dtype=cp.int64)
@@ -770,6 +806,15 @@ def _batched_topk_neighbors_cuda(
             reference_chunk = reference_gpu[reference_start:reference_end]
             chunk_reference_indices = reference_indices_gpu[reference_start:reference_end]
             chunk_distances = _distance_chunk_cuda(cp, query_chunk, reference_chunk, mode=mode)
+            if query_regime_chunk is not None and reference_regime_gpu is not None:
+                reference_regime_chunk = reference_regime_gpu[reference_start:reference_end]
+                regime_penalty = _regime_penalty_chunk_cuda(
+                    cp,
+                    query_regime_chunk,
+                    reference_regime_chunk,
+                )
+                if regime_penalty is not None:
+                    chunk_distances = chunk_distances + float(regime_lambda) * regime_penalty
             if query_limits is not None:
                 valid = chunk_reference_indices[cp.newaxis, :] < query_limits[:, cp.newaxis]
                 chunk_distances = cp.where(valid, chunk_distances, cp.inf)
@@ -799,6 +844,9 @@ def _batched_topk_neighbors_for_candidate_spacings_cuda(
     mode: str,
     query_batch_size: int,
     reference_chunk_size: int,
+    query_regime_matrix: np.ndarray | None = None,
+    reference_regime_matrix: np.ndarray | None = None,
+    regime_lambda: float = 0.0,
 ) -> dict[int, tuple[np.ndarray, np.ndarray]]:
     if any(candidate_spacing <= 0 for candidate_spacing in candidate_spacing_grid):
         raise ValueError("candidate_spacing values must be positive")
@@ -812,6 +860,11 @@ def _batched_topk_neighbors_for_candidate_spacings_cuda(
     cp = _load_cupy()
     reference_gpu = cp.asarray(reference_matrix, dtype=cp.float32)
     reference_indices_gpu = cp.arange(reference_matrix.shape[0], dtype=cp.int64)
+    reference_regime_gpu = (
+        cp.asarray(reference_regime_matrix, dtype=cp.float32)
+        if reference_regime_matrix is not None and regime_lambda > 0.0
+        else None
+    )
     effective_ks = {
         candidate_spacing: min(
             max_k,
@@ -839,6 +892,11 @@ def _batched_topk_neighbors_for_candidate_spacings_cuda(
     for query_start in range(0, query_matrix.shape[0], query_batch_size):
         query_end = min(query_start + query_batch_size, query_matrix.shape[0])
         query_chunk = cp.asarray(query_matrix[query_start:query_end], dtype=cp.float32)
+        query_regime_chunk = (
+            cp.asarray(query_regime_matrix[query_start:query_end], dtype=cp.float32)
+            if query_regime_matrix is not None and reference_regime_gpu is not None and regime_lambda > 0.0
+            else None
+        )
         best_distances_by_spacing = {
             candidate_spacing: cp.full(
                 (query_chunk.shape[0], effective_k),
@@ -860,6 +918,15 @@ def _batched_topk_neighbors_for_candidate_spacings_cuda(
             reference_end = min(reference_start + reference_chunk_size, reference_matrix.shape[0])
             reference_chunk = reference_gpu[reference_start:reference_end]
             chunk_distances = _distance_chunk_cuda(cp, query_chunk, reference_chunk, mode=mode)
+            if query_regime_chunk is not None and reference_regime_gpu is not None:
+                reference_regime_chunk = reference_regime_gpu[reference_start:reference_end]
+                regime_penalty = _regime_penalty_chunk_cuda(
+                    cp,
+                    query_regime_chunk,
+                    reference_regime_chunk,
+                )
+                if regime_penalty is not None:
+                    chunk_distances = chunk_distances + float(regime_lambda) * regime_penalty
             chunk_reference_indices_np = np.arange(reference_start, reference_end, dtype=np.int64)
             chunk_reference_indices_gpu = reference_indices_gpu[reference_start:reference_end]
 
@@ -912,6 +979,9 @@ def _batched_topk_neighbors(
     max_workers: int = 1,
     distance_device: str = "cpu",
     query_reference_limits: np.ndarray | None = None,
+    query_regime_matrix: np.ndarray | None = None,
+    reference_regime_matrix: np.ndarray | None = None,
+    regime_lambda: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     if reference_matrix.shape[0] == 0:
         empty_indices = np.full((query_matrix.shape[0], 0), -1, dtype=np.int64)
@@ -929,6 +999,9 @@ def _batched_topk_neighbors(
             query_batch_size=query_batch_size,
             reference_chunk_size=reference_chunk_size,
             query_reference_limits=query_reference_limits,
+            query_regime_matrix=query_regime_matrix,
+            reference_regime_matrix=reference_regime_matrix,
+            regime_lambda=regime_lambda,
         )
     if query_reference_limits is not None:
         raise ValueError("query_reference_limits is only supported by the CUDA distance backend")
@@ -946,6 +1019,11 @@ def _batched_topk_neighbors(
     def process_query_range(query_range: tuple[int, int]) -> tuple[int, int, np.ndarray, np.ndarray]:
         query_start, query_end = query_range
         query_chunk = query_matrix[query_start:query_end]
+        query_regime_chunk = (
+            query_regime_matrix[query_start:query_end]
+            if query_regime_matrix is not None and reference_regime_matrix is not None and regime_lambda > 0.0
+            else None
+        )
         best_distances = np.full((query_chunk.shape[0], effective_k), np.inf, dtype=np.float64)
         best_indices = np.full((query_chunk.shape[0], effective_k), -1, dtype=np.int64)
 
@@ -953,6 +1031,14 @@ def _batched_topk_neighbors(
             reference_end = min(reference_start + reference_chunk_size, reference_matrix.shape[0])
             reference_chunk = reference_matrix[reference_start:reference_end]
             chunk_distances = _distance_chunk(query_chunk, reference_chunk, mode=mode)
+            if query_regime_chunk is not None and reference_regime_matrix is not None:
+                reference_regime_chunk = reference_regime_matrix[reference_start:reference_end]
+                regime_penalty = _regime_penalty_chunk(
+                    query_regime_chunk,
+                    reference_regime_chunk,
+                )
+                if regime_penalty is not None:
+                    chunk_distances = chunk_distances + float(regime_lambda) * regime_penalty
             chunk_indices = np.broadcast_to(
                 reference_indices[reference_start:reference_end],
                 chunk_distances.shape,
@@ -1009,6 +1095,9 @@ def _static_topk_neighbors(
     reference_chunk_size: int,
     max_workers: int = 1,
     distance_device: str = "cpu",
+    reference_regime_matrix: np.ndarray | None = None,
+    query_regime_matrix: np.ndarray | None = None,
+    regime_lambda: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     if candidate_spacing <= 0:
         raise ValueError("candidate_spacing must be positive")
@@ -1024,6 +1113,9 @@ def _static_topk_neighbors(
         reference_chunk_size=reference_chunk_size,
         max_workers=max_workers,
         distance_device=distance_device,
+        query_regime_matrix=query_regime_matrix,
+        reference_regime_matrix=reference_regime_matrix,
+        regime_lambda=regime_lambda,
     )
 
 
@@ -1040,6 +1132,9 @@ def _static_distance_predictions(
     reference_chunk_size: int,
     max_workers: int = 1,
     distance_device: str = "cpu",
+    reference_regime_matrix: np.ndarray | None = None,
+    query_regime_matrix: np.ndarray | None = None,
+    regime_lambda: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     top_indices, _ = _static_topk_neighbors(
         X_reference,
@@ -1051,6 +1146,9 @@ def _static_distance_predictions(
         reference_chunk_size=reference_chunk_size,
         max_workers=max_workers,
         distance_device=distance_device,
+        reference_regime_matrix=reference_regime_matrix,
+        query_regime_matrix=query_regime_matrix,
+        regime_lambda=regime_lambda,
     )
     if top_indices.shape[1] == 0:
         return (
@@ -1073,6 +1171,8 @@ def _walkforward_distance_predictions_serial(
     reference_chunk_size: int,
     quiet: bool = False,
     distance_device: str = "cpu",
+    regime_matrix: np.ndarray | None = None,
+    regime_lambda: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     predictions = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
     scores = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
@@ -1087,6 +1187,16 @@ def _walkforward_distance_predictions_serial(
             continue
         query = X[position:position + 1]
         reference = X[candidate_positions]
+        query_regime = (
+            regime_matrix[position:position + 1]
+            if regime_matrix is not None and regime_lambda > 0.0
+            else None
+        )
+        reference_regime = (
+            regime_matrix[candidate_positions]
+            if regime_matrix is not None and regime_lambda > 0.0
+            else None
+        )
         top_indices, _ = _batched_topk_neighbors(
             query,
             reference,
@@ -1097,6 +1207,9 @@ def _walkforward_distance_predictions_serial(
             reference_chunk_size=reference_chunk_size,
             max_workers=1,
             distance_device=distance_device,
+            query_regime_matrix=query_regime,
+            reference_regime_matrix=reference_regime,
+            regime_lambda=regime_lambda,
         )
         neighbor_labels = y[top_indices]
         prediction, score = _vote_from_neighbor_labels(
@@ -1144,6 +1257,8 @@ def _walkforward_topk_neighbors_cuda(
     query_batch_size: int,
     reference_chunk_size: int,
     quiet: bool = False,
+    regime_matrix: np.ndarray | None = None,
+    regime_lambda: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     top_indices_all = np.full((eval_positions.shape[0], k), -1, dtype=np.int64)
     top_distances_all = np.full((eval_positions.shape[0], k), np.inf, dtype=np.float64)
@@ -1159,6 +1274,16 @@ def _walkforward_topk_neighbors_cuda(
         candidate_positions = np.arange(max_position, dtype=np.int64)[::candidate_spacing]
         if candidate_positions.size == 0:
             continue
+        query_regime = (
+            regime_matrix[chunk_positions]
+            if regime_matrix is not None and regime_lambda > 0.0
+            else None
+        )
+        reference_regime = (
+            regime_matrix[candidate_positions]
+            if regime_matrix is not None and regime_lambda > 0.0
+            else None
+        )
         top_indices, top_distances = _batched_topk_neighbors(
             X[chunk_positions],
             X[candidate_positions],
@@ -1170,6 +1295,9 @@ def _walkforward_topk_neighbors_cuda(
             max_workers=1,
             distance_device="cuda",
             query_reference_limits=chunk_positions,
+            query_regime_matrix=query_regime,
+            reference_regime_matrix=reference_regime,
+            regime_lambda=regime_lambda,
         )
         top_indices_all[start:end, :top_indices.shape[1]] = top_indices
         top_distances_all[start:end, :top_distances.shape[1]] = top_distances
@@ -1189,6 +1317,8 @@ def _walkforward_distance_predictions_cuda(
     query_batch_size: int,
     reference_chunk_size: int,
     quiet: bool = False,
+    regime_matrix: np.ndarray | None = None,
+    regime_lambda: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     top_indices, top_distances = _walkforward_topk_neighbors_cuda(
         X,
@@ -1199,6 +1329,8 @@ def _walkforward_distance_predictions_cuda(
         query_batch_size=query_batch_size,
         reference_chunk_size=reference_chunk_size,
         quiet=quiet,
+        regime_matrix=regime_matrix,
+        regime_lambda=regime_lambda,
     )
     return _vote_walkforward_neighbors(
         y,
@@ -1223,6 +1355,8 @@ def _walkforward_distance_predictions(
     max_workers: int = 1,
     quiet: bool = False,
     distance_device: str = "cpu",
+    regime_matrix: np.ndarray | None = None,
+    regime_lambda: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     backend = _resolve_distance_backend(distance_device)
     if backend.resolved_device == "cuda":
@@ -1237,6 +1371,8 @@ def _walkforward_distance_predictions(
             query_batch_size=query_batch_size,
             reference_chunk_size=reference_chunk_size,
             quiet=quiet,
+            regime_matrix=regime_matrix,
+            regime_lambda=regime_lambda,
         )
 
     max_workers = _resolve_max_workers(max_workers)
@@ -1252,6 +1388,8 @@ def _walkforward_distance_predictions(
             reference_chunk_size=reference_chunk_size,
             quiet=quiet,
             distance_device=backend.resolved_device,
+            regime_matrix=regime_matrix,
+            regime_lambda=regime_lambda,
         )
 
     chunks = [
@@ -1272,6 +1410,8 @@ def _walkforward_distance_predictions(
             reference_chunk_size=reference_chunk_size,
             quiet=quiet,
             distance_device=backend.resolved_device,
+            regime_matrix=regime_matrix,
+            regime_lambda=regime_lambda,
         )
 
     with ThreadPoolExecutor(max_workers=min(max_workers, len(chunks))) as executor:
