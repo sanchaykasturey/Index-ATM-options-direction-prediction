@@ -55,20 +55,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--train-eval-rows",
         type=int,
-        default=None,
-        help="Optional cap on train walk-forward rows for diagnostics.",
+        default=10000,
+        help="Optional cap on train walk-forward rows for diagnostics. Defaults to 10000 for cloud GPU efficiency.",
     )
     parser.add_argument(
         "--query-batch-size",
         type=int,
-        default=32,
-        help="Query batch size for static distance evaluation.",
+        default=None,
+        help="Query batch size for exact distance evaluation. Defaults come from --gpu-profile.",
     )
     parser.add_argument(
         "--reference-chunk-size",
         type=int,
-        default=512,
-        help="Reference chunk size for exact distance evaluation.",
+        default=None,
+        help="Reference chunk size for exact distance evaluation. Defaults come from --gpu-profile.",
     )
     parser.add_argument(
         "--max-workers",
@@ -79,8 +79,29 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--distance-device",
         choices=("cpu", "cuda", "auto"),
-        default="cpu",
-        help="Distance backend for exact kNN evaluation. Use cuda for CuPy/NVIDIA acceleration.",
+        default="cuda",
+        help="Distance backend for exact kNN evaluation. Defaults to cuda for V2 cloud training.",
+    )
+    parser.add_argument(
+        "--gpu-profile",
+        choices=("t4", "l4", "l40s", "custom"),
+        default="l4",
+        help="GPU batch preset. L4 is tuned for a 24GB Lightning AI Studio instance.",
+    )
+    parser.add_argument(
+        "--allow-cpu",
+        action="store_true",
+        help="Allow CPU fallback. By default, V2 cloud training requires CUDA.",
+    )
+    parser.add_argument(
+        "--with-baselines",
+        action="store_true",
+        help="Also run CPU-side majority/persistence/logistic baselines. Disabled by default for cloud full training.",
+    )
+    parser.add_argument(
+        "--with-ablations",
+        action="store_true",
+        help="Also run V2 feature ablations. Disabled by default for cloud full training.",
     )
     return parser
 
@@ -100,6 +121,10 @@ def main(argv: list[str] | None = None) -> int:
         reference_chunk_size=args.reference_chunk_size,
         max_workers=args.max_workers,
         distance_device=args.distance_device,
+        gpu_profile=args.gpu_profile,
+        require_gpu=not args.allow_cpu,
+        include_baselines=args.with_baselines,
+        include_ablations=args.with_ablations,
     )
     run_root = result["run_root"]
     metrics = result["metrics"]

@@ -671,12 +671,14 @@ def _distance_chunk_cuda(
     reference_chunk: Any,
     *,
     mode: str,
+    accumulation_dtype: Any | None = None,
 ) -> Any:
     delta = cp.abs(query_chunk[:, cp.newaxis, :] - reference_chunk[cp.newaxis, :, :])
+    dtype = cp.float64 if accumulation_dtype is None else accumulation_dtype
     if mode == "lorentzian":
-        return cp.log1p(delta).sum(axis=2, dtype=cp.float64)
+        return cp.log1p(delta).sum(axis=2, dtype=dtype)
     if mode == "manhattan":
-        return delta.sum(axis=2, dtype=cp.float64)
+        return delta.sum(axis=2, dtype=dtype)
     raise ValueError(f"Unsupported distance mode: {mode}")
 
 
@@ -696,11 +698,14 @@ def _regime_penalty_chunk_cuda(
     cp: Any,
     query_regime_chunk: Any | None,
     reference_regime_chunk: Any | None,
+    *,
+    accumulation_dtype: Any | None = None,
 ) -> Any | None:
     if query_regime_chunk is None or reference_regime_chunk is None:
         return None
+    dtype = cp.float64 if accumulation_dtype is None else accumulation_dtype
     delta = cp.abs(query_regime_chunk[:, cp.newaxis, :] - reference_regime_chunk[cp.newaxis, :, :])
-    return delta.sum(axis=2, dtype=cp.float64) / float(2 * int(query_regime_chunk.shape[1]))
+    return delta.sum(axis=2, dtype=dtype) / float(2 * int(query_regime_chunk.shape[1]))
 
 
 def _update_topk(
@@ -965,6 +970,161 @@ def _batched_topk_neighbors_for_candidate_spacings_cuda(
         candidate_spacing: (all_indices[candidate_spacing], all_distances[candidate_spacing])
         for candidate_spacing in spacings
     }
+
+
+def _batched_topk_neighbors_for_spacings_and_regime_lambdas_cuda(
+    query_matrix: np.ndarray,
+    reference_matrix: np.ndarray,
+    candidate_spacing_grid: list[int],
+    regime_lambda_grid: list[float],
+    *,
+    max_k: int,
+    mode: str,
+    query_batch_size: int,
+    reference_chunk_size: int,
+    query_regime_matrix: np.ndarray | None = None,
+    reference_regime_matrix: np.ndarray | None = None,
+) -> dict[tuple[int, float], tuple[np.ndarray, np.ndarray]]:
+    if any(candidate_spacing <= 0 for candidate_spacing in candidate_spacing_grid):
+        raise ValueError("candidate_spacing values must be positive")
+
+    spacings = sorted(set(int(value) for value in candidate_spacing_grid))
+    lambdas = sorted(set(float(value) for value in regime_lambda_grid))
+    if reference_matrix.shape[0] == 0:
+        empty_indices = np.full((query_matrix.shape[0], 0), -1, dtype=np.int64)
+        empty_distances = np.full((query_matrix.shape[0], 0), np.nan, dtype=np.float32)
+        return {
+            (candidate_spacing, regime_lambda): (empty_indices, empty_distances)
+            for candidate_spacing in spacings
+            for regime_lambda in lambdas
+        }
+
+    cp = _load_cupy()
+    reference_gpu = cp.asarray(reference_matrix, dtype=cp.float32)
+    reference_indices_gpu = cp.arange(reference_matrix.shape[0], dtype=cp.int64)
+    use_regime = (
+        query_regime_matrix is not None
+        and reference_regime_matrix is not None
+        and any(regime_lambda > 0.0 for regime_lambda in lambdas)
+    )
+    reference_regime_gpu = (
+        cp.asarray(reference_regime_matrix, dtype=cp.float32)
+        if use_regime
+        else None
+    )
+    reference_positions = np.arange(reference_matrix.shape[0], dtype=np.int64)
+    effective_ks = {
+        candidate_spacing: min(max_k, int(reference_positions[::candidate_spacing].shape[0]))
+        for candidate_spacing in spacings
+    }
+    all_indices = {
+        (candidate_spacing, regime_lambda): np.full(
+            (query_matrix.shape[0], effective_ks[candidate_spacing]),
+            -1,
+            dtype=np.int64,
+        )
+        for candidate_spacing in spacings
+        for regime_lambda in lambdas
+    }
+    all_distances = {
+        (candidate_spacing, regime_lambda): np.full(
+            (query_matrix.shape[0], effective_ks[candidate_spacing]),
+            np.inf,
+            dtype=np.float32,
+        )
+        for candidate_spacing in spacings
+        for regime_lambda in lambdas
+    }
+
+    for query_start in range(0, query_matrix.shape[0], query_batch_size):
+        query_end = min(query_start + query_batch_size, query_matrix.shape[0])
+        query_chunk = cp.asarray(query_matrix[query_start:query_end], dtype=cp.float32)
+        query_regime_chunk = (
+            cp.asarray(query_regime_matrix[query_start:query_end], dtype=cp.float32)
+            if use_regime and reference_regime_gpu is not None
+            else None
+        )
+        best_distances_by_key = {
+            (candidate_spacing, regime_lambda): cp.full(
+                (query_chunk.shape[0], effective_ks[candidate_spacing]),
+                cp.inf,
+                dtype=cp.float32,
+            )
+            for candidate_spacing in spacings
+            for regime_lambda in lambdas
+        }
+        best_indices_by_key = {
+            (candidate_spacing, regime_lambda): cp.full(
+                (query_chunk.shape[0], effective_ks[candidate_spacing]),
+                -1,
+                dtype=cp.int64,
+            )
+            for candidate_spacing in spacings
+            for regime_lambda in lambdas
+        }
+
+        for reference_start in range(0, reference_matrix.shape[0], reference_chunk_size):
+            reference_end = min(reference_start + reference_chunk_size, reference_matrix.shape[0])
+            reference_chunk = reference_gpu[reference_start:reference_end]
+            base_distances = _distance_chunk_cuda(
+                cp,
+                query_chunk,
+                reference_chunk,
+                mode=mode,
+                accumulation_dtype=cp.float32,
+            )
+            regime_penalty = None
+            if query_regime_chunk is not None and reference_regime_gpu is not None:
+                regime_penalty = _regime_penalty_chunk_cuda(
+                    cp,
+                    query_regime_chunk,
+                    reference_regime_gpu[reference_start:reference_end],
+                    accumulation_dtype=cp.float32,
+                )
+
+            chunk_reference_indices_np = np.arange(reference_start, reference_end, dtype=np.int64)
+            chunk_reference_indices_gpu = reference_indices_gpu[reference_start:reference_end]
+            for candidate_spacing in spacings:
+                first_spacing_position = (-reference_start) % candidate_spacing
+                if first_spacing_position >= chunk_reference_indices_np.size:
+                    continue
+                spacing_reference_indices = chunk_reference_indices_gpu[
+                    first_spacing_position::candidate_spacing
+                ]
+                spacing_indices = cp.broadcast_to(
+                    spacing_reference_indices,
+                    (query_chunk.shape[0], spacing_reference_indices.shape[0]),
+                )
+                spacing_base = base_distances[:, first_spacing_position::candidate_spacing]
+                spacing_penalty = (
+                    regime_penalty[:, first_spacing_position::candidate_spacing]
+                    if regime_penalty is not None
+                    else None
+                )
+                for regime_lambda in lambdas:
+                    if regime_lambda > 0.0 and spacing_penalty is not None:
+                        spacing_distances = spacing_base + cp.float32(regime_lambda) * spacing_penalty
+                    else:
+                        spacing_distances = spacing_base
+                    key = (candidate_spacing, regime_lambda)
+                    best_distances, best_indices = _update_topk_cuda(
+                        cp,
+                        best_distances_by_key[key],
+                        best_indices_by_key[key],
+                        spacing_distances,
+                        spacing_indices,
+                        effective_ks[candidate_spacing],
+                    )
+                    best_distances_by_key[key] = best_distances
+                    best_indices_by_key[key] = best_indices
+
+        for key in best_indices_by_key:
+            all_indices[key][query_start:query_end] = cp.asnumpy(best_indices_by_key[key])
+            all_distances[key][query_start:query_end] = cp.asnumpy(best_distances_by_key[key])
+
+    for key in all_distances:
+        all_indices[key][~np.isfinite(all_distances[key])] = -1
+    return all_indices
 
 
 def _batched_topk_neighbors(

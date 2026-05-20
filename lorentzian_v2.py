@@ -113,6 +113,11 @@ PRIMARY_COMPARISON_METRICS = (
     "class_0_recall",
     "non_neutral_prediction_rate",
 )
+GPU_BATCH_PRESETS = {
+    "t4": {"query_batch_size": 64, "reference_chunk_size": 1024},
+    "l4": {"query_batch_size": 128, "reference_chunk_size": 2048},
+    "l40s": {"query_batch_size": 256, "reference_chunk_size": 4096},
+}
 
 
 def _load_v1_default_feature_columns() -> list[str]:
@@ -132,6 +137,31 @@ def _try_read_csv(
     except EmptyDataError:
         issues.append(f"{path.name} is empty")
         return pd.DataFrame()
+
+
+def _resolve_v2_batch_sizes(
+    *,
+    gpu_profile: str,
+    query_batch_size: int | None,
+    reference_chunk_size: int | None,
+) -> tuple[int, int]:
+    profile = str(gpu_profile).lower()
+    if profile not in {*GPU_BATCH_PRESETS, "custom"}:
+        raise ValueError(f"gpu_profile must be one of: {sorted([*GPU_BATCH_PRESETS, 'custom'])}")
+    preset = GPU_BATCH_PRESETS.get(profile, {})
+    resolved_query_batch_size = (
+        int(query_batch_size)
+        if query_batch_size is not None
+        else int(preset.get("query_batch_size", 32))
+    )
+    resolved_reference_chunk_size = (
+        int(reference_chunk_size)
+        if reference_chunk_size is not None
+        else int(preset.get("reference_chunk_size", 512))
+    )
+    if resolved_query_batch_size <= 0 or resolved_reference_chunk_size <= 0:
+        raise ValueError("query_batch_size and reference_chunk_size must be positive")
+    return resolved_query_batch_size, resolved_reference_chunk_size
 
 
 def freeze_v2_dataset(
@@ -347,7 +377,10 @@ def _build_validation_grids_for_targets_v2(
     distance_device: str = "cpu",
     quiet: bool = False,
 ) -> pd.DataFrame:
-    from lorentzian_v1 import _static_topk_neighbors
+    from lorentzian_v1 import (
+        _batched_topk_neighbors_for_spacings_and_regime_lambdas_cuda,
+        _static_topk_neighbors,
+    )
 
     target_frames = {
         target: _prepare_target_frame_v2(frame, feature_columns=feature_columns, target=target)
@@ -379,6 +412,43 @@ def _build_validation_grids_for_targets_v2(
         X_validation = reference_validation.loc[:, feature_columns].to_numpy(dtype=np.float32)
         train_regime = _regime_matrix(reference_train)
         validation_regime = _regime_matrix(reference_validation)
+        if str(distance_device).lower() == "cuda":
+            _train_log(
+                "  CUDA fused validation grid over candidate_spacing x regime_lambda",
+                quiet,
+            )
+            top_indices_by_key = _batched_topk_neighbors_for_spacings_and_regime_lambdas_cuda(
+                X_validation,
+                X_train,
+                candidate_spacing_grid,
+                regime_lambda_grid,
+                max_k=max(k_grid),
+                mode="lorentzian",
+                query_batch_size=query_batch_size,
+                reference_chunk_size=reference_chunk_size,
+                query_regime_matrix=validation_regime,
+                reference_regime_matrix=train_regime,
+            )
+            for candidate_spacing in candidate_spacing_grid:
+                for regime_lambda in regime_lambda_grid:
+                    top_indices, _ = top_indices_by_key[(int(candidate_spacing), float(regime_lambda))]
+                    for target in targets:
+                        y_train = split_frames[target]["train"]["y_true"].astype(int).to_numpy()
+                        y_validation = split_frames[target]["validation"]["y_true"].astype(int).to_numpy()
+                        validation_grid_rows.extend(
+                            _validation_grid_rows_from_neighbor_labels_v2(
+                                neighbor_labels=y_train[top_indices],
+                                y_validation=y_validation,
+                                target=target,
+                                feature_set_name=feature_set_name,
+                                candidate_spacing=candidate_spacing,
+                                regime_lambda=float(regime_lambda),
+                                k_grid=k_grid,
+                                vote_threshold_grid=vote_threshold_grid,
+                            )
+                        )
+            return pd.DataFrame.from_records(validation_grid_rows)
+
         for candidate_spacing in candidate_spacing_grid:
             _train_log(
                 f"  candidate_spacing={candidate_spacing} (max_k={max(k_grid)})",
@@ -424,6 +494,36 @@ def _build_validation_grids_for_targets_v2(
         y_validation = target_work["validation"]["y_true"].astype(int).to_numpy()
         train_regime = _regime_matrix(target_work["train"])
         validation_regime = _regime_matrix(target_work["validation"])
+        if str(distance_device).lower() == "cuda":
+            top_indices_by_key = _batched_topk_neighbors_for_spacings_and_regime_lambdas_cuda(
+                X_validation,
+                X_train,
+                candidate_spacing_grid,
+                regime_lambda_grid,
+                max_k=max(k_grid),
+                mode="lorentzian",
+                query_batch_size=query_batch_size,
+                reference_chunk_size=reference_chunk_size,
+                query_regime_matrix=validation_regime,
+                reference_regime_matrix=train_regime,
+            )
+            for candidate_spacing in candidate_spacing_grid:
+                for regime_lambda in regime_lambda_grid:
+                    top_indices, _ = top_indices_by_key[(int(candidate_spacing), float(regime_lambda))]
+                    validation_grid_rows.extend(
+                        _validation_grid_rows_from_neighbor_labels_v2(
+                            neighbor_labels=y_train[top_indices],
+                            y_validation=y_validation,
+                            target=target,
+                            feature_set_name=feature_set_name,
+                            candidate_spacing=candidate_spacing,
+                            regime_lambda=float(regime_lambda),
+                            k_grid=k_grid,
+                            vote_threshold_grid=vote_threshold_grid,
+                        )
+                    )
+            continue
+
         for candidate_spacing in candidate_spacing_grid:
             for regime_lambda in regime_lambda_grid:
                 top_indices, _ = _static_topk_neighbors(
@@ -1136,10 +1236,14 @@ def train_lorentzian_suite_v2(
     smoke: bool = False,
     smoke_days_per_split: int = 5,
     train_eval_rows: int | None = None,
-    query_batch_size: int = 32,
-    reference_chunk_size: int = 512,
+    query_batch_size: int | None = None,
+    reference_chunk_size: int | None = None,
     max_workers: int | None = None,
-    distance_device: str = "cpu",
+    distance_device: str = "cuda",
+    gpu_profile: str = "l4",
+    require_gpu: bool = False,
+    include_baselines: bool = False,
+    include_ablations: bool = False,
     quiet: bool = False,
 ) -> dict[str, Any]:
     t_total = time.perf_counter()
@@ -1165,11 +1269,22 @@ def train_lorentzian_suite_v2(
         else _resolve_max_workers(max_workers)
     )
     distance_backend = _resolve_distance_backend(distance_device)
+    if require_gpu and distance_backend.resolved_device != "cuda":
+        raise RuntimeError(
+            "V2 GPU-optimized training requires a working CUDA backend. "
+            "Install requirements-gpu-cuda13.txt and run on the L4 instance with --distance-device cuda."
+        )
+    resolved_query_batch_size, resolved_reference_chunk_size = _resolve_v2_batch_sizes(
+        gpu_profile=gpu_profile,
+        query_batch_size=query_batch_size,
+        reference_chunk_size=reference_chunk_size,
+    )
     run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_root = output_root / run_id
     run_root.mkdir(parents=True, exist_ok=True)
     _train_log(
-        f"run_id={run_id} workers={resolved_max_workers} distance_device={distance_backend.resolved_device}",
+        f"run_id={run_id} workers={resolved_max_workers} distance_device={distance_backend.resolved_device} "
+        f"query_batch_size={resolved_query_batch_size} reference_chunk_size={resolved_reference_chunk_size}",
         quiet,
     )
 
@@ -1179,11 +1294,15 @@ def train_lorentzian_suite_v2(
     vote_threshold_grid = [0, 1] if smoke else [0, 1, 2]
     candidate_spacing_grid = [1, 4] if smoke else [1, 2, 4]
     regime_lambda_grid = [0.0, 4.0] if smoke else [0.0, 1.0, 2.0, 4.0, 8.0, 16.0]
-    ablation_feature_set_names = [
-        "v2_no_formal_fractal",
-        "v2_no_relational_clustering",
-        "v2_v1_compatible_features",
-    ]
+    ablation_feature_set_names = (
+        [
+            "v2_no_formal_fractal",
+            "v2_no_relational_clustering",
+            "v2_v1_compatible_features",
+        ]
+        if include_ablations
+        else []
+    )
 
     feature_columns = feature_sets[tuning_feature_set_name]
     _train_log("building validation grids...", quiet)
@@ -1196,8 +1315,8 @@ def train_lorentzian_suite_v2(
         vote_threshold_grid=vote_threshold_grid,
         candidate_spacing_grid=candidate_spacing_grid,
         regime_lambda_grid=regime_lambda_grid,
-        query_batch_size=query_batch_size,
-        reference_chunk_size=reference_chunk_size,
+        query_batch_size=resolved_query_batch_size,
+        reference_chunk_size=resolved_reference_chunk_size,
         max_workers=resolved_max_workers,
         distance_device=distance_backend.resolved_device,
         quiet=quiet,
@@ -1309,8 +1428,8 @@ def train_lorentzian_suite_v2(
                 k=k,
                 candidate_spacing=candidate_spacing,
                 mode=mode,
-                query_batch_size=query_batch_size,
-                reference_chunk_size=reference_chunk_size,
+                query_batch_size=resolved_query_batch_size,
+                reference_chunk_size=resolved_reference_chunk_size,
                 max_workers=resolved_max_workers,
                 distance_device=distance_backend.resolved_device,
                 reference_regime_matrix=reference_regime,
@@ -1365,8 +1484,8 @@ def train_lorentzian_suite_v2(
                 vote_threshold=vote_threshold,
                 candidate_spacing=candidate_spacing,
                 mode=mode,
-                reference_chunk_size=reference_chunk_size,
-                query_batch_size=query_batch_size,
+                reference_chunk_size=resolved_reference_chunk_size,
+                query_batch_size=resolved_query_batch_size,
                 max_workers=resolved_max_workers,
                 quiet=quiet,
                 distance_device=distance_backend.resolved_device,
@@ -1535,7 +1654,11 @@ def train_lorentzian_suite_v2(
                 tau=float(assets["tau"]),
             )
 
-    baseline_models = ("majority_class", "persistence", "logistic_regression", "manhattan_knn")
+    baseline_models = (
+        ("majority_class", "persistence", "logistic_regression", "manhattan_knn")
+        if include_baselines
+        else ("manhattan_knn",)
+    )
     for target in ("call", "put"):
         _train_log(f"evaluating target={target}...", quiet)
         selected = selected_models[target]
@@ -1911,9 +2034,13 @@ def train_lorentzian_suite_v2(
         "smoke": smoke,
         "smoke_days_per_split": smoke_days_per_split,
         "train_eval_rows": train_eval_rows,
-        "query_batch_size": query_batch_size,
-        "reference_chunk_size": reference_chunk_size,
+        "query_batch_size": resolved_query_batch_size,
+        "reference_chunk_size": resolved_reference_chunk_size,
         "max_workers": resolved_max_workers,
+        "gpu_profile": gpu_profile,
+        "require_gpu": require_gpu,
+        "include_baselines": include_baselines,
+        "include_ablations": include_ablations,
         "tuning_feature_set": tuning_feature_set_name,
         "ablation_feature_sets": ablation_feature_set_names,
         "k_grid": k_grid,
