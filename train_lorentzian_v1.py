@@ -70,6 +70,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional worker count for exact-distance evaluation. Defaults to auto for --full and 1 for --smoke.",
     )
+    parser.add_argument(
+        "--distance-device",
+        choices=("cpu", "cuda", "auto"),
+        default="cpu",
+        help="Distance backend for exact kNN evaluation. Use cuda for CuPy/NVIDIA acceleration.",
+    )
     return parser
 
 
@@ -86,6 +92,7 @@ def main(argv: list[str] | None = None) -> int:
         query_batch_size=args.query_batch_size,
         reference_chunk_size=args.reference_chunk_size,
         max_workers=args.max_workers,
+        distance_device=args.distance_device,
     )
     run_root = result["run_root"]
     metrics = result["metrics"]

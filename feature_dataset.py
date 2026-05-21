@@ -883,7 +883,8 @@ def verify_feature_dataset(output_root: Path) -> dict:
         if manifest:
             for col in manifest["default_model_feature_columns"]:
                 if col in df.columns:
-                    if not np.isfinite(df[col]).all():
+                    values = pd.to_numeric(df[col], errors="coerce")
+                    if not np.isfinite(values).all():
                         issues.append(f"{day_dir.name}: {col} has non-finite values")
                 else:
                     issues.append(f"{day_dir.name}: missing default model column {col}")

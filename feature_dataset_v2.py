@@ -1,703 +1,977 @@
 from __future__ import annotations
 
-import hashlib
+import csv
 import json
-from dataclasses import dataclass
+import math
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
 
 from feature_dataset import (
-    BUILD_SUMMARY_FILENAME,
+    CROSS_PAIRS,
+    CROSS_RELATION_NAMES,
     EPS,
     FEATURE_MANIFEST_FILENAME,
     FEATURES_FILENAME,
+    INSTRUMENTS,
     LABEL_THRESHOLDS_FILENAME,
+    LOCAL_STATE_FEATURE_NAMES,
+    RELATION_COLS_FOR_INSTABILITY,
     SPLIT_RANGES,
+    TEXTURE_PAIRS,
     VERIFICATION_REPORT_FILENAME,
+    _get_calendar_expiry_feature_names,
+    _get_cross_relation_feature_names,
+    _get_label_columns,
+    _get_local_state_feature_names,
+    _get_market_texture_feature_names as _get_v1_market_texture_feature_names,
+    _roughness_raw,
+    _run_length_from_mask,
+    _split_for_date,
+    _top3_share_raw,
+    assign_splits,
+    compute_calendar_expiry_features,
     compute_causal_zscore,
+    compute_cross_relation_features,
+    compute_labels,
+    compute_local_state_features,
+    compute_market_texture_features as compute_market_texture_features_v1,
+    load_merged_chronological_frame,
+    write_build_summary,
+    write_label_thresholds,
+    write_manifest,
+    write_per_day_features,
+    write_verification_report,
 )
-from lorentzian_v1 import (
-    FREEZE_REPORT_FILENAME,
-    load_feature_dataset as load_legacy_feature_dataset,
-)
+from nifty_atm_pipeline import EXPECTED_MINUTES_PER_DAY
 
-CANONICAL_V1_FEATURE_DATASET_ROOT = Path("data") / "processed" / "atm-options-state-features-v1"
-CANONICAL_V2_SOURCE_DATASET_ROOT = (
+CANONICAL_FEATURE_V2_DATASET_ROOT = (
     Path("data") / "processed" / "atm-options-state-features-v2-fractal"
 )
-CANONICAL_V2_REPAIRED_DATASET_ROOT = (
-    Path("data") / "processed" / "atm-options-state-features-v2-repaired"
-)
-
+REGIME_THRESHOLDS_FILENAME = "_v2_regime_thresholds.json"
 SPLIT_EXPORTS_DIRNAME = "split_exports"
-REPAIRED_REGIME_THRESHOLDS_FILENAME = "_v2_repaired_regime_thresholds.json"
-REPAIRED_BUILD_REPORT_FILENAME = "_v2_repaired_build_report.json"
 
-INSTRUMENTS = ("idx", "call", "put")
-CLASS_LABELS = (-1, 0, 1)
-SPLIT_ORDER = ("train", "validation", "test")
-PAIR_PREFIXES = (
-    ("idx", "call", "idx_minus_call"),
-    ("idx", "put", "idx_minus_put"),
-    ("call", "put", "call_minus_put"),
+_SHORT_RV_WINDOWS = (3, 8, 24)
+_FRACTAL_WINDOW = 30
+_ACF_WINDOW = 30
+_GHE_LAGS = (1, 2, 4, 8)
+_DFA_SCALES = (5, 10, 15)
+_CSV_FLOAT_DECIMALS = 10
+_RV3_FIRST_VALID_INDEX = 2
+_RV24_FIRST_VALID_INDEX = 23
+_FRACTAL_FIRST_VALID_INDEX = 29
+_ROUGHNESS8_ON_RV3_FIRST_VALID_INDEX = _RV3_FIRST_VALID_INDEX + 8 - 1
+_ROUGHNESS20_ON_RV3_FIRST_VALID_INDEX = _RV3_FIRST_VALID_INDEX + 20 - 1
+_ROUGHNESS24_ON_ABSRET_MEAN3_FIRST_VALID_INDEX = _RV3_FIRST_VALID_INDEX + 24 - 1
+_RELATIONAL_HIGH_CHANGE_HISTORY_WINDOW = 30
+_RELATIONAL_HIGH_CHANGE_SHARE_WINDOW = 20
+_RELATIONAL_HIGH_CHANGE_EVENT_FIRST_VALID_INDEX = _RELATIONAL_HIGH_CHANGE_HISTORY_WINDOW
+_RELATIONAL_HIGH_CHANGE_SHARE_FIRST_VALID_INDEX = (
+    _RELATIONAL_HIGH_CHANGE_EVENT_FIRST_VALID_INDEX + _RELATIONAL_HIGH_CHANGE_SHARE_WINDOW - 1
 )
-PRUNING_CORRELATION_THRESHOLD = 0.98
-CLIP_LOWER_QUANTILE = 0.001
-CLIP_UPPER_QUANTILE = 0.999
-DYNAMIC_LABEL_PERCENTILE = 33.0
-DYNAMIC_LABEL_MIN_ROWS = 120
-RV_REGIME_COLUMN_TEMPLATE = "{target}_label_rv_bucket"
+_SCALE_LOG_X = np.log(np.asarray(_SHORT_RV_WINDOWS, dtype=np.float64))
+_SCALE_LOG_X_CENTERED = _SCALE_LOG_X - _SCALE_LOG_X.mean()
+_SCALE_LOG_X_DENOM = float(np.sum(_SCALE_LOG_X_CENTERED ** 2))
 
 
-@dataclass(frozen=True)
-class DatasetBundleV2:
-    dataset_root: Path
-    frame: pd.DataFrame
-    manifest: dict[str, Any]
-    thresholds: dict[str, Any]
-    verification_report: dict[str, Any]
-    regime_thresholds: dict[str, Any]
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _feature_day_dirs(dataset_root: Path) -> list[Path]:
-    return sorted(
-        [
-            path
-            for path in dataset_root.iterdir()
-            if path.is_dir() and path.name and path.name[0].isdigit()
-        ]
-    )
-
-
-def load_repaired_feature_dataset(
-    dataset_root: Path = CANONICAL_V2_REPAIRED_DATASET_ROOT,
-) -> DatasetBundleV2:
-    manifest_path = dataset_root / FEATURE_MANIFEST_FILENAME
-    thresholds_path = dataset_root / LABEL_THRESHOLDS_FILENAME
-    verification_path = dataset_root / VERIFICATION_REPORT_FILENAME
-    regime_thresholds_path = dataset_root / REPAIRED_REGIME_THRESHOLDS_FILENAME
-    for path in (
-        manifest_path,
-        thresholds_path,
-        verification_path,
-        regime_thresholds_path,
-    ):
-        if not path.exists():
-            raise FileNotFoundError(f"Missing repaired V2 artifact: {path}")
-
-    frames: list[pd.DataFrame] = []
-    for day_dir in _feature_day_dirs(dataset_root):
-        day_path = day_dir / FEATURES_FILENAME
-        if not day_path.exists():
-            raise FileNotFoundError(f"Missing repaired V2 feature day file: {day_path}")
-        frames.append(pd.read_csv(day_path, dtype={"DateTime": "string"}))
-
-    if not frames:
-        raise ValueError(f"No per-day repaired V2 feature files found under {dataset_root}")
-
-    frame = pd.concat(frames, ignore_index=True)
-    frame = frame.sort_values(["trade_date", "minute_index"], kind="stable").reset_index(
-        drop=True
-    )
-    return DatasetBundleV2(
-        dataset_root=dataset_root,
-        frame=frame,
-        manifest=_read_json(manifest_path),
-        thresholds=_read_json(thresholds_path),
-        verification_report=_read_json(verification_path),
-        regime_thresholds=_read_json(regime_thresholds_path),
-    )
-
-
-def _write_per_day_features(df: pd.DataFrame, output_root: Path) -> None:
-    output_root.mkdir(parents=True, exist_ok=True)
-    for trade_date, group in df.groupby("trade_date", sort=True):
-        day_dir = output_root / str(trade_date)
-        day_dir.mkdir(parents=True, exist_ok=True)
-        group.to_csv(day_dir / FEATURES_FILENAME, index=False, float_format="%.10f")
-
-
-def _write_build_summary(output_root: Path, df: pd.DataFrame) -> None:
-    rows: list[dict[str, Any]] = []
-    for trade_date, group in df.groupby("trade_date", sort=True):
-        rows.append(
-            {
-                "Date": str(trade_date),
-                "Rows": int(len(group.index)),
-                "Split": str(group["split"].iloc[0]),
-            }
-        )
-    pd.DataFrame.from_records(rows).to_csv(
-        output_root / BUILD_SUMMARY_FILENAME,
-        index=False,
-    )
-
-
-def _write_split_exports(df: pd.DataFrame, output_root: Path) -> None:
-    split_root = output_root / SPLIT_EXPORTS_DIRNAME
-    split_root.mkdir(parents=True, exist_ok=True)
-    for split in SPLIT_ORDER:
-        split_dir = split_root / split
-        split_dir.mkdir(parents=True, exist_ok=True)
-        split_frame = df.loc[df["split"] == split].copy()
-        split_frame.to_csv(split_dir / FEATURES_FILENAME, index=False, float_format="%.10f")
-
-
-def _load_v1_manifest(
-    v1_root: Path = CANONICAL_V1_FEATURE_DATASET_ROOT,
-) -> dict[str, Any]:
-    manifest_path = v1_root / FEATURE_MANIFEST_FILENAME
-    if not manifest_path.exists():
-        raise FileNotFoundError(f"Missing frozen V1 manifest: {manifest_path}")
-    return _read_json(manifest_path)
-
-
-def _ordered_subset(columns: list[str], allowed: set[str]) -> list[str]:
-    return [column for column in columns if column in allowed]
-
-
-def _numeric_feature_columns(df: pd.DataFrame) -> list[str]:
-    return [
-        column
-        for column in df.columns
-        if pd.api.types.is_numeric_dtype(df[column])
-    ]
-
-
-def _is_probably_discrete_column(series: pd.Series, column: str) -> bool:
-    if column.startswith("weekday_") or column.startswith("is_"):
-        return True
-    if "regime_" in column and "score" not in column:
-        return True
-    non_null = series.dropna()
-    if non_null.empty:
-        return True
-    unique_values = sorted(pd.unique(non_null))
-    if set(unique_values).issubset({-1, 0, 1}):
-        return True
-    if set(unique_values).issubset({0, 1}):
-        return True
-    return False
-
-
-def _path_efficiency_raw(window: np.ndarray) -> float:
-    if len(window) < 5:
-        return 1.0
-    diffs = np.abs(np.diff(window))
-    total_path = float(diffs.sum())
-    if total_path <= EPS:
-        return 1.0
-    displacement = abs(float(window[-1]) - float(window[0]))
-    return float(np.clip(displacement / total_path, 0.0, 1.0))
-
-
-def _grouped_roll_apply(
-    df: pd.DataFrame,
-    column: str,
+def _grouped_rolling_apply(
+    series: pd.Series,
+    trade_dates: pd.Series,
     *,
     window: int,
-    raw_function,
-    min_periods: int = 1,
+    func,
+    min_periods: int | None = None,
 ) -> pd.Series:
-    return df.groupby("trade_date")[column].transform(
-        lambda x: x.rolling(window=window, min_periods=min_periods).apply(
-            raw_function,
+    rolling_min_periods = window if min_periods is None else min_periods
+    result = series.groupby(trade_dates).transform(
+        lambda x: x.rolling(window=window, min_periods=rolling_min_periods).apply(
+            func,
             raw=True,
         )
     )
+    return result.fillna(0.0)
 
 
-def _signed_bucket_from_thresholds(
-    values: pd.Series,
+def _rolling_sum_by_day(
+    series: pd.Series,
+    trade_dates: pd.Series,
     *,
-    q33: float,
-    q66: float,
+    window: int,
 ) -> pd.Series:
-    bucket = pd.Series(0.0, index=values.index, dtype="float64")
-    bucket.loc[values <= q33] = -1.0
-    bucket.loc[values >= q66] = 1.0
-    return bucket
-
-
-def _add_repaired_roughness_features(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
-    metadata: dict[str, Any] = {"base_columns": [], "cross_columns": []}
-    for instrument in INSTRUMENTS:
-        absret_column = f"{instrument}_absret_1"
-        mean3_column = f"{instrument}_absret_mean3"
-        df[mean3_column] = df.groupby("trade_date")[absret_column].transform(
-            lambda x: x.rolling(window=3, min_periods=1).mean()
-        )
-
-        eff20 = f"{instrument}_absret_path_efficiency_20"
-        rough20 = f"{instrument}_absret_roughness_bounded_20"
-        df[eff20] = _grouped_roll_apply(
-            df,
-            absret_column,
-            window=20,
-            raw_function=_path_efficiency_raw,
-        ).fillna(1.0)
-        df[rough20] = 1.0 - df[eff20]
-
-        eff24 = f"{instrument}_absret_mean3_path_efficiency_24"
-        rough24 = f"{instrument}_absret_mean3_roughness_bounded_24"
-        df[eff24] = _grouped_roll_apply(
-            df,
-            mean3_column,
-            window=24,
-            raw_function=_path_efficiency_raw,
-        ).fillna(1.0)
-        df[rough24] = 1.0 - df[eff24]
-
-        metadata["base_columns"].extend([eff20, rough20, eff24, rough24])
-
-    for left, right, prefix in PAIR_PREFIXES:
-        left_col = f"{left}_absret_roughness_bounded_20"
-        right_col = f"{right}_absret_roughness_bounded_20"
-        out_col = f"{prefix}_absret_roughness_bounded_20"
-        df[out_col] = df[left_col] - df[right_col]
-        metadata["cross_columns"].append(out_col)
-
-    df["option_roughness_bounded_imbalance"] = (
-        df["call_absret_roughness_bounded_20"]
-        - df["put_absret_roughness_bounded_20"]
-    )
-    metadata["cross_columns"].append("option_roughness_bounded_imbalance")
-    return df, metadata
-
-
-def _add_zscores(df: pd.DataFrame, columns: list[str]) -> tuple[pd.DataFrame, list[str]]:
-    z_columns: list[str] = []
-    for column in columns:
-        z_column = f"z_{column}"
-        df[z_column] = compute_causal_zscore(pd.to_numeric(df[column], errors="coerce")).fillna(0.0)
-        z_columns.append(z_column)
-    return df, z_columns
-
-
-def _add_fixed_and_index_labels(
-    df: pd.DataFrame,
-    *,
-    fixed_thresholds: dict[str, Any],
-) -> tuple[pd.DataFrame, dict[str, Any]]:
-    df["call_label_fixed"] = df["call_label"]
-    df["put_label_fixed"] = df["put_label"]
-    df["idx_next_ret"] = (
-        df.groupby("trade_date")["idx_Close"].shift(-1) / df["idx_Close"] - 1.0
-    )
-
-    train_mask = df["split"] == "train"
-    tau_idx = float(
-        np.percentile(
-            df.loc[train_mask, "idx_next_ret"].abs().dropna(),
-            fixed_thresholds.get("percentile", DYNAMIC_LABEL_PERCENTILE),
-        )
-    )
-    df["idx_label_fixed"] = _apply_trinary_labels(df["idx_next_ret"], tau_idx)
-    return df, {
-        "tau_call_fixed": float(fixed_thresholds["tau_call"]),
-        "tau_put_fixed": float(fixed_thresholds["tau_put"]),
-        "tau_idx_fixed": tau_idx,
-    }
-
-
-def _apply_trinary_labels(next_ret: pd.Series, tau: float) -> pd.Series:
-    labels = pd.Series(np.nan, index=next_ret.index, dtype="float64")
-    labels.loc[next_ret > tau] = 1.0
-    labels.loc[next_ret < -tau] = -1.0
-    labels.loc[next_ret.abs() <= tau] = 0.0
-    return labels
-
-
-def _dte_bucket(series: pd.Series) -> pd.Series:
-    values = pd.to_numeric(series, errors="coerce").fillna(999)
-    return pd.Series(
-        np.where(values <= 0, "0", np.where(values <= 1, "1", "2+")),
-        index=series.index,
-        dtype="string",
-    )
-
-
-def _time_bucket(series: pd.Series) -> pd.Series:
-    values = pd.to_numeric(series, errors="coerce").fillna(0)
-    return pd.Series(
-        np.where(values <= 59, "open", np.where(values <= 179, "mid", "late")),
-        index=series.index,
-        dtype="string",
-    )
-
-
-def _assign_tercile_bucket(
-    values: pd.Series,
-    *,
-    q33: float,
-    q66: float,
-) -> pd.Series:
-    bucket = pd.Series("mid", index=values.index, dtype="string")
-    bucket.loc[values <= q33] = "low"
-    bucket.loc[values >= q66] = "high"
-    return bucket
-
-
-def _group_tau_table(
-    train_frame: pd.DataFrame,
-    *,
-    next_ret_column: str,
-    grouping: list[str],
-    min_rows: int = DYNAMIC_LABEL_MIN_ROWS,
-) -> pd.DataFrame:
-    if not grouping:
-        tau = float(
-            np.percentile(
-                train_frame[next_ret_column].abs().dropna(),
-                DYNAMIC_LABEL_PERCENTILE,
-            )
-        )
-        return pd.DataFrame({"tau": [tau], "rows": [int(train_frame[next_ret_column].notna().sum())]})
-
-    rows: list[dict[str, Any]] = []
-    grouped = train_frame.groupby(grouping, dropna=False, sort=True)
-    for keys, group in grouped:
-        if not isinstance(keys, tuple):
-            keys = (keys,)
-        abs_values = group[next_ret_column].abs().dropna()
-        if abs_values.shape[0] < min_rows:
-            continue
-        row = {group_col: key for group_col, key in zip(grouping, keys)}
-        row["tau"] = float(np.percentile(abs_values, DYNAMIC_LABEL_PERCENTILE))
-        row["rows"] = int(abs_values.shape[0])
-        rows.append(row)
-    return pd.DataFrame.from_records(rows)
-
-
-def _apply_dynamic_tau(
-    df: pd.DataFrame,
-    *,
-    target: str,
-    mode_name: str,
-    grouping: list[str],
-    fallback_groupings: list[list[str]],
-    next_ret_column: str,
-    min_rows: int,
-) -> tuple[pd.DataFrame, dict[str, Any]]:
-    work = df.copy()
-    train_frame = work.loc[work["split"] == "train"].copy()
-    global_tau = float(
-        np.percentile(
-            train_frame[next_ret_column].abs().dropna(),
-            DYNAMIC_LABEL_PERCENTILE,
-        )
-    )
-    tau_series = pd.Series(global_tau, index=work.index, dtype="float64")
-    tables: list[dict[str, Any]] = []
-    all_groupings = [grouping, *fallback_groupings]
-    for grouping_keys in all_groupings:
-        if not grouping_keys:
-            continue
-        table = _group_tau_table(
-            train_frame,
-            next_ret_column=next_ret_column,
-            grouping=grouping_keys,
-            min_rows=min_rows,
-        )
-        if table.empty:
-            tables.append(
-                {"keys": grouping_keys, "rows": 0, "used_rows": 0, "fallback_only": True}
-            )
-            continue
-        merge_columns = [*grouping_keys, "tau"]
-        merged = work[grouping_keys].merge(
-            table[merge_columns],
-            on=grouping_keys,
-            how="left",
-        )["tau"]
-        tau_series = tau_series.where(~merged.notna(), merged.fillna(tau_series))
-        tables.append(
-            {
-                "keys": grouping_keys,
-                "rows": int(table.shape[0]),
-                "used_rows": int(merged.notna().sum()),
-                "fallback_only": False,
-            }
-        )
-
-    tau_column = f"{target}_tau_{mode_name}"
-    label_column = f"{target}_label_{mode_name}"
-    work[tau_column] = tau_series.astype("float64")
-    work[label_column] = _apply_trinary_labels(work[next_ret_column], work[tau_column])
-    return work, {
-        "global_tau": global_tau,
-        "grouping": grouping,
-        "fallback_groupings": fallback_groupings,
-        "tables": tables,
-    }
-
-
-def _add_dynamic_labels(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
-    work = df.copy()
-    work["dte_bucket"] = _dte_bucket(work["dte_numeric"])
-    work["time_bucket"] = _time_bucket(work["minute_index"])
-
-    metadata: dict[str, Any] = {}
-    for target in INSTRUMENTS:
-        next_ret_column = f"{target}_next_ret"
-        rv_signal = pd.to_numeric(work[f"{target}_log_rv_20"], errors="coerce")
-        train_mask = work["split"] == "train"
-        q33, q66 = np.percentile(rv_signal.loc[train_mask].dropna(), [33.0, 66.0])
-        rv_bucket_column = RV_REGIME_COLUMN_TEMPLATE.format(target=target)
-        work[rv_bucket_column] = _assign_tercile_bucket(rv_signal, q33=q33, q66=q66)
-
-        mode_payload: dict[str, Any] = {
-            "rv_bucket_thresholds": {"q33": float(q33), "q66": float(q66)},
-        }
-        for mode_name, grouping, fallbacks in (
-            ("dynamic_dte_time", ["dte_bucket", "time_bucket"], [["time_bucket"]]),
-            ("dynamic_rv", [rv_bucket_column], [[]]),
-            (
-                "dynamic_combined",
-                ["dte_bucket", "time_bucket", rv_bucket_column],
-                [["dte_bucket", "time_bucket"], ["time_bucket", rv_bucket_column], ["time_bucket"]],
-            ),
-        ):
-            work, mode_meta = _apply_dynamic_tau(
-                work,
-                target=target,
-                mode_name=mode_name,
-                grouping=grouping,
-                fallback_groupings=fallbacks,
-                next_ret_column=next_ret_column,
-                min_rows=DYNAMIC_LABEL_MIN_ROWS,
-            )
-            mode_payload[mode_name] = mode_meta
-        metadata[target] = mode_payload
-    return work, metadata
-
-
-def _add_regime_features(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
-    work = df.copy()
-    train_mask = work["split"] == "train"
-    thresholds: dict[str, Any] = {
-        "bucket_method": "per_instrument_train_quantiles_33_66",
-        "signals": {},
-    }
-
-    for signal_name, column_template in (
-        ("roughness", "{instrument}_absret_mean3_roughness_bounded_24"),
-        ("cluster", "{instrument}_absret_acf_mean_1_8"),
-        ("multiscale", "{instrument}_rv_scale_slope_3_8_24"),
-    ):
-        thresholds["signals"][signal_name] = {}
-        for instrument in INSTRUMENTS:
-            source_column = column_template.format(instrument=instrument)
-            train_values = pd.to_numeric(work.loc[train_mask, source_column], errors="coerce").dropna()
-            q33, q66 = np.percentile(train_values, [33.0, 66.0])
-            thresholds["signals"][signal_name][instrument] = {
-                "source_column": source_column,
-                "q33": float(q33),
-                "q66": float(q66),
-            }
-            bucket_column = f"{instrument}_regime_{signal_name}_bucket"
-            work[bucket_column] = _signed_bucket_from_thresholds(
-                pd.to_numeric(work[source_column], errors="coerce"),
-                q33=float(q33),
-                q66=float(q66),
-            )
-
-    for instrument in INSTRUMENTS:
-        signal_buckets = [
-            f"{instrument}_regime_roughness_bucket",
-            f"{instrument}_regime_cluster_bucket",
-            f"{instrument}_regime_multiscale_bucket",
-        ]
-        work[f"{instrument}_regime_score"] = work[signal_buckets].mean(axis=1)
-
-    work["option_regime_score_imbalance"] = (
-        work["call_regime_score"] - work["put_regime_score"]
-    )
-    work["option_avg_regime_score_minus_idx"] = (
-        (work["call_regime_score"] + work["put_regime_score"]) / 2.0
-    ) - work["idx_regime_score"]
-    return work, thresholds
-
-
-def _classify_feature_family(column: str) -> str:
-    lower = column.lower()
-    if column.startswith("weekday_") or column.startswith("is_") or lower in {
-        "z_dte_numeric",
-        "z_dte_inverse",
-    }:
-        return "calendar"
-    if "regime_" in lower:
-        return "regime"
-    if "hurst" in lower or "dfa_alpha" in lower or "mfdfa" in lower or "delta_h" in lower:
-        return "formal_fractal"
-    if "acf_mean" in lower and "abs_delta" not in lower:
-        return "acf_cluster"
-    if "rv_scale_slope" in lower or "rv_8_to_24" in lower or "rv_3_to_24" in lower or "log_rv_24" in lower:
-        return "multiscale"
-    if "roughness_bounded" in lower or "path_efficiency" in lower:
-        return "repaired_roughness"
-    if "roughness" in lower:
-        return "legacy_roughness"
-    if "abs_delta" in lower or "instability_shock" in lower or "high_change_" in lower:
-        return "cross_instability"
-    if lower.startswith("z_idx_") or lower.startswith("z_call_") or lower.startswith("z_put_"):
-        for needle in (
-            "_bb",
-            "_rsi9",
-            "_cci9",
-            "_close_ema",
-            "_ema9_ema20",
-        ):
-            if needle in lower and "_minus_" not in lower:
-                return "local_state"
-    if "_minus_" in lower and (
-        "_bb" in lower or "_rsi9" in lower or "_cci9" in lower or "_ema9_ema20" in lower
-    ):
-        return "cross_relation"
-    return "texture_core"
-
-
-def _build_feature_family_map(columns: list[str]) -> dict[str, str]:
-    return {column: _classify_feature_family(column) for column in columns}
-
-
-def _deterministic_prune_correlated_columns(
-    train_frame: pd.DataFrame,
-    columns: list[str],
-    *,
-    threshold: float = PRUNING_CORRELATION_THRESHOLD,
-) -> dict[str, Any]:
-    if not columns:
-        return {
-            "requested_columns": [],
-            "pruned_columns": [],
-            "dropped_columns": [],
-            "threshold": float(threshold),
-        }
-
-    corr = (
-        train_frame.loc[:, columns]
-        .apply(pd.to_numeric, errors="coerce")
-        .corr()
-        .abs()
+    return (
+        series.groupby(trade_dates)
+        .transform(lambda x: x.rolling(window=window, min_periods=window).sum())
         .fillna(0.0)
     )
-    kept: list[str] = []
-    dropped: list[dict[str, Any]] = []
-    for column in columns:
-        conflict = next(
-            (
-                kept_column
-                for kept_column in kept
-                if float(corr.loc[column, kept_column]) >= threshold
-            ),
-            None,
-        )
-        if conflict is None:
-            kept.append(column)
-            continue
-        dropped.append(
-            {
-                "column": column,
-                "kept_against": conflict,
-                "abs_correlation": float(corr.loc[column, conflict]),
-            }
-        )
-    return {
-        "requested_columns": list(columns),
-        "pruned_columns": kept,
-        "dropped_columns": dropped,
-        "threshold": float(threshold),
-    }
 
 
-def _build_train_clip_thresholds(
-    train_frame: pd.DataFrame,
-    columns: list[str],
-) -> dict[str, dict[str, float]]:
-    thresholds: dict[str, dict[str, float]] = {}
-    for column in columns:
-        series = pd.to_numeric(train_frame[column], errors="coerce")
-        if _is_probably_discrete_column(series, column):
+def _rolling_mean_by_day(
+    series: pd.Series,
+    trade_dates: pd.Series,
+    *,
+    window: int,
+) -> pd.Series:
+    return (
+        series.groupby(trade_dates)
+        .transform(lambda x: x.rolling(window=window, min_periods=window).mean())
+        .fillna(0.0)
+    )
+
+
+def _mean_autocorr_raw(window: np.ndarray, max_lag: int) -> float:
+    values = np.asarray(window, dtype=np.float64)
+    if values.size <= max_lag:
+        return 0.0
+    corrs: list[float] = []
+    for lag in range(1, max_lag + 1):
+        left = values[:-lag]
+        right = values[lag:]
+        if left.size < 2:
+            break
+        left_std = float(np.std(left))
+        right_std = float(np.std(right))
+        if left_std <= EPS or right_std <= EPS:
+            corrs.append(0.0)
             continue
-        if series.dropna().empty:
+        corr = float(np.corrcoef(left, right)[0, 1])
+        corrs.append(corr if np.isfinite(corr) else 0.0)
+    if not corrs:
+        return 0.0
+    return float(np.mean(corrs))
+
+
+def _rolling_mean_autocorr_by_day(
+    series: pd.Series,
+    trade_dates: pd.Series,
+    *,
+    max_lag: int,
+    window: int = _ACF_WINDOW,
+) -> pd.Series:
+    return _grouped_rolling_apply(
+        series,
+        trade_dates,
+        window=window,
+        func=lambda values: _mean_autocorr_raw(values, max_lag),
+    )
+
+
+def _vectorized_scale_slope(
+    rv_short: pd.Series,
+    rv_mid: pd.Series,
+    rv_long: pd.Series,
+) -> np.ndarray:
+    y = np.vstack(
+        [
+            np.log1p(rv_short.to_numpy(dtype=np.float64)),
+            np.log1p(rv_mid.to_numpy(dtype=np.float64)),
+            np.log1p(rv_long.to_numpy(dtype=np.float64)),
+        ]
+    )
+    return ((_SCALE_LOG_X_CENTERED[:, None] * y).sum(axis=0) / _SCALE_LOG_X_DENOM).astype(
+        np.float64
+    )
+
+
+def _generalized_hurst_raw(window: np.ndarray, q: int) -> float:
+    values = np.asarray(window, dtype=np.float64)
+    if values.size < _FRACTAL_WINDOW or not np.isfinite(values).all():
+        return 0.0
+
+    x_vals: list[float] = []
+    y_vals: list[float] = []
+    for lag in _GHE_LAGS:
+        if lag >= values.size:
             continue
-        lower = float(series.quantile(CLIP_LOWER_QUANTILE))
-        upper = float(series.quantile(CLIP_UPPER_QUANTILE))
-        if not np.isfinite(lower) or not np.isfinite(upper):
+        diffs = np.abs(values[lag:] - values[:-lag]) ** q
+        stat = float(np.mean(diffs))
+        if not np.isfinite(stat) or stat <= EPS:
             continue
-        if upper <= lower:
+        x_vals.append(float(math.log(lag)))
+        y_vals.append(float(math.log(stat)))
+
+    if len(x_vals) < 2:
+        return 0.0
+
+    x = np.asarray(x_vals, dtype=np.float64)
+    y = np.asarray(y_vals, dtype=np.float64)
+    denom = float(np.sum((x - x.mean()) ** 2))
+    if denom <= EPS:
+        return 0.0
+    slope = float(np.sum((x - x.mean()) * (y - y.mean())) / denom)
+    return float(slope / q)
+
+
+def _dfa_alpha_raw(window: np.ndarray) -> float:
+    values = np.asarray(window, dtype=np.float64)
+    if values.size < _FRACTAL_WINDOW or not np.isfinite(values).all():
+        return 0.0
+
+    profile = np.cumsum(values - values.mean())
+    x_vals: list[float] = []
+    y_vals: list[float] = []
+    for scale in _DFA_SCALES:
+        segments = values.size // scale
+        if segments < 2:
             continue
-        thresholds[column] = {
-            "lower": lower,
-            "upper": upper,
-            "lower_quantile": CLIP_LOWER_QUANTILE,
-            "upper_quantile": CLIP_UPPER_QUANTILE,
-        }
+
+        fluctuations: list[float] = []
+        x_index = np.arange(scale, dtype=np.float64)
+        for segment_index in range(segments):
+            start = segment_index * scale
+            end = start + scale
+            segment = profile[start:end]
+            coeffs = np.polyfit(x_index, segment, 1)
+            trend = np.polyval(coeffs, x_index)
+            fluctuations.append(float(np.mean((segment - trend) ** 2)))
+
+        if not fluctuations:
+            continue
+        f_scale = math.sqrt(float(np.mean(fluctuations)))
+        if not np.isfinite(f_scale) or f_scale <= EPS:
+            continue
+        x_vals.append(float(math.log(scale)))
+        y_vals.append(float(math.log(f_scale)))
+
+    if len(x_vals) < 2:
+        return 0.0
+
+    x = np.asarray(x_vals, dtype=np.float64)
+    y = np.asarray(y_vals, dtype=np.float64)
+    denom = float(np.sum((x - x.mean()) ** 2))
+    if denom <= EPS:
+        return 0.0
+    return float(np.sum((x - x.mean()) * (y - y.mean())) / denom)
+
+
+def _rolling_run_length_from_series(
+    series: pd.Series,
+    trade_dates: pd.Series,
+    *,
+    window: int,
+) -> pd.Series:
+    run_lengths: list[pd.Series] = []
+    for _, group in series.groupby(trade_dates):
+        rolling_q75 = group.rolling(window=window, min_periods=window).quantile(0.75)
+        mask = (group > rolling_q75).fillna(False).to_numpy(dtype=bool)
+        run_lengths.append(pd.Series(_run_length_from_mask(mask), index=group.index))
+    return pd.concat(run_lengths).sort_index().fillna(0.0)
+
+
+def _rolling_sum_full_window(values: np.ndarray, window: int) -> np.ndarray:
+    result = np.zeros(values.shape[0], dtype=np.float64)
+    if values.shape[0] < window:
+        return result
+    cumsum = np.cumsum(values, dtype=np.float64)
+    result[window - 1 :] = cumsum[window - 1 :]
+    if window < values.shape[0]:
+        result[window:] -= cumsum[:-window]
+    return result
+
+
+def _rolling_mean_full_window(values: np.ndarray, window: int) -> np.ndarray:
+    sums = _rolling_sum_full_window(values, window)
+    result = np.zeros(values.shape[0], dtype=np.float64)
+    if values.shape[0] >= window:
+        result[window - 1 :] = sums[window - 1 :] / float(window)
+    return result
+
+
+def _prior_rolling_quantile(
+    values: np.ndarray,
+    *,
+    history_window: int,
+    quantile: float,
+) -> np.ndarray:
+    thresholds = np.full(values.shape[0], np.nan, dtype=np.float64)
+    if values.shape[0] <= history_window:
+        return thresholds
+    history_windows = sliding_window_view(values, window_shape=history_window)
+    thresholds[history_window:] = np.quantile(history_windows[:-1], quantile, axis=1)
     return thresholds
 
 
-def _sorted_unique(columns: list[str]) -> list[str]:
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for column in columns:
-        if column in seen:
-            continue
-        seen.add(column)
-        ordered.append(column)
-    return ordered
-
-
-def _build_feature_sets(
-    df: pd.DataFrame,
+def _high_change_mask_from_prior_history(
+    values: np.ndarray,
     *,
-    source_manifest: dict[str, Any],
-    v1_manifest: dict[str, Any],
-    repaired_roughness_z_columns: list[str],
-    repaired_roughness_raw_columns: list[str],
-    regime_columns: list[str],
-) -> dict[str, list[str]]:
-    source_default = list(source_manifest["default_model_feature_columns"])
-    v1_default = [
+    history_window: int,
+    quantile: float = 0.75,
+) -> np.ndarray:
+    value_array = np.asarray(values, dtype=np.float64)
+    thresholds = _prior_rolling_quantile(
+        value_array,
+        history_window=history_window,
+        quantile=quantile,
+    )
+    mask = np.zeros(thresholds.shape[0], dtype=bool)
+    valid = np.isfinite(thresholds)
+    if np.any(valid):
+        mask[valid] = value_array[valid] > thresholds[valid]
+    return mask
+
+
+def _rolling_high_change_share_full_window(
+    values: np.ndarray,
+    *,
+    history_window: int,
+    share_window: int,
+) -> np.ndarray:
+    high_change_mask = _high_change_mask_from_prior_history(
+        values,
+        history_window=history_window,
+    )
+    share = _rolling_mean_full_window(high_change_mask.astype(np.float64), share_window)
+    return _zero_before_first_valid(
+        share,
+        history_window + share_window - 1,
+    )
+
+
+def _rolling_top3_share_full_window(values: np.ndarray, window: int) -> np.ndarray:
+    result = np.zeros(values.shape[0], dtype=np.float64)
+    if values.shape[0] < window:
+        return result
+    windows = sliding_window_view(values, window_shape=window)
+    top3 = np.partition(windows, -3, axis=1)[:, -3:].sum(axis=1)
+    totals = np.maximum(windows.sum(axis=1), EPS)
+    result[window - 1 :] = top3 / totals
+    return result
+
+
+def _rolling_roughness_full_window(values: np.ndarray, window: int) -> np.ndarray:
+    result = np.zeros(values.shape[0], dtype=np.float64)
+    if values.shape[0] < window:
+        return result
+    windows = sliding_window_view(values, window_shape=window)
+    diffs_sum = np.abs(np.diff(windows, axis=1)).sum(axis=1)
+    denom = np.abs(windows[:, -1] - windows[:, 0])
+    roughness = np.divide(
+        diffs_sum,
+        denom,
+        out=np.zeros_like(diffs_sum, dtype=np.float64),
+        where=denom >= EPS,
+    )
+    result[window - 1 :] = roughness
+    return result
+
+
+def _rolling_high_change_run_length(
+    values: np.ndarray,
+    *,
+    history_window: int,
+    cap: int,
+) -> np.ndarray:
+    high_change_mask = _high_change_mask_from_prior_history(
+        values,
+        history_window=history_window,
+    )
+    run_lengths = np.minimum(_run_length_from_mask(high_change_mask), cap).astype(np.float64)
+    return _zero_before_first_valid(run_lengths, history_window)
+
+
+def _zero_before_first_valid(values: np.ndarray, first_valid_index: int) -> np.ndarray:
+    masked = np.asarray(values, dtype=np.float64).copy()
+    if first_valid_index > 0:
+        masked[:first_valid_index] = 0.0
+    return masked
+
+
+def _rowwise_linear_slope(x: np.ndarray, y: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    valid_counts = valid.sum(axis=1)
+    slope = np.zeros(y.shape[0], dtype=np.float64)
+    usable = valid_counts >= 2
+    if not np.any(usable):
+        return slope
+
+    x_sum = (valid * x).sum(axis=1)
+    y_sum = (valid * y).sum(axis=1)
+    x_mean = np.divide(x_sum, valid_counts, out=np.zeros_like(x_sum), where=usable)
+    y_mean = np.divide(y_sum, valid_counts, out=np.zeros_like(y_sum), where=usable)
+    x_centered = x - x_mean[:, None]
+    y_centered = y - y_mean[:, None]
+    denom = (valid * (x_centered ** 2)).sum(axis=1)
+    numer = (valid * x_centered * y_centered).sum(axis=1)
+    slope = np.divide(numer, denom, out=np.zeros_like(numer), where=denom > EPS)
+    slope[~usable] = 0.0
+    slope[~np.isfinite(slope)] = 0.0
+    return slope
+
+
+def _rolling_mean_autocorr_full_window(
+    values: np.ndarray,
+    *,
+    max_lag: int,
+    window: int = _ACF_WINDOW,
+) -> np.ndarray:
+    result = np.zeros(values.shape[0], dtype=np.float64)
+    if values.shape[0] < window:
+        return result
+
+    windows = sliding_window_view(values, window_shape=window)
+    lag_corrs: list[np.ndarray] = []
+    for lag in range(1, max_lag + 1):
+        left = windows[:, :-lag]
+        right = windows[:, lag:]
+        if left.shape[1] < 2:
+            break
+        left_mean = left.mean(axis=1, keepdims=True)
+        right_mean = right.mean(axis=1, keepdims=True)
+        left_centered = left - left_mean
+        right_centered = right - right_mean
+        left_std = np.sqrt(np.mean(left_centered ** 2, axis=1))
+        right_std = np.sqrt(np.mean(right_centered ** 2, axis=1))
+        denom = left_std * right_std
+        cov = np.mean(left_centered * right_centered, axis=1)
+        valid = (left_std > EPS) & (right_std > EPS)
+        corr = np.divide(cov, denom, out=np.zeros_like(cov), where=valid)
+        corr[~np.isfinite(corr)] = 0.0
+        lag_corrs.append(corr)
+
+    if lag_corrs:
+        result[window - 1 :] = np.mean(np.vstack(lag_corrs), axis=0)
+    return result
+
+
+def _rolling_generalized_hurst_full_window(values: np.ndarray, *, q: int) -> np.ndarray:
+    result = np.zeros(values.shape[0], dtype=np.float64)
+    if values.shape[0] < _FRACTAL_WINDOW:
+        return result
+
+    windows = sliding_window_view(values, window_shape=_FRACTAL_WINDOW)
+    stats = np.column_stack(
+        [
+            np.mean(np.abs(windows[:, lag:] - windows[:, :-lag]) ** q, axis=1)
+            for lag in _GHE_LAGS
+        ]
+    )
+    valid = np.isfinite(stats) & (stats > EPS)
+    safe_stats = np.where(valid, stats, 1.0)
+    y = np.log(safe_stats)
+    x = np.log(np.asarray(_GHE_LAGS, dtype=np.float64))[None, :]
+    slope = _rowwise_linear_slope(x, y, valid) / float(q)
+    result[_FRACTAL_WINDOW - 1 :] = slope
+    return result
+
+
+def _rolling_dfa_alpha_full_window(values: np.ndarray) -> np.ndarray:
+    result = np.zeros(values.shape[0], dtype=np.float64)
+    if values.shape[0] < _FRACTAL_WINDOW:
+        return result
+
+    windows = sliding_window_view(values, window_shape=_FRACTAL_WINDOW).astype(np.float64, copy=False)
+    centered = windows - windows.mean(axis=1, keepdims=True)
+    profile = np.cumsum(centered, axis=1)
+
+    scales: list[int] = []
+    fluctuations: list[np.ndarray] = []
+    for scale in _DFA_SCALES:
+        segments = _FRACTAL_WINDOW // scale
+        if segments < 2:
+            continue
+        trimmed = profile[:, : segments * scale].reshape(profile.shape[0], segments, scale)
+        x = np.arange(scale, dtype=np.float64)
+        x_mean = x.mean()
+        x_centered = x - x_mean
+        denom = float(np.sum(x_centered ** 2))
+        segment_mean = trimmed.mean(axis=2, keepdims=True)
+        slope = np.sum((trimmed - segment_mean) * x_centered, axis=2, keepdims=True) / denom
+        intercept = segment_mean - slope * x_mean
+        trend = intercept + slope * x
+        mse = np.mean((trimmed - trend) ** 2, axis=2)
+        f_scale = np.sqrt(np.mean(mse, axis=1))
+        fluctuations.append(f_scale)
+        scales.append(scale)
+
+    if len(scales) < 2:
+        return result
+
+    stats = np.column_stack(fluctuations)
+    valid = np.isfinite(stats) & (stats > EPS)
+    safe_stats = np.where(valid, stats, 1.0)
+    y = np.log(safe_stats)
+    x = np.log(np.asarray(scales, dtype=np.float64))[None, :]
+    slope = _rowwise_linear_slope(x, y, valid)
+    result[_FRACTAL_WINDOW - 1 :] = slope
+    return result
+
+
+def _compute_regime_thresholds(train_frame: pd.DataFrame) -> dict[str, Any]:
+    if "minute_index" in train_frame.columns:
+        train_frame = train_frame.loc[
+            train_frame["minute_index"].to_numpy(dtype=np.int64) >= _FRACTAL_FIRST_VALID_INDEX
+        ].copy()
+    regime_signals = _regime_signal_series(train_frame)
+    roughness_signal = regime_signals["roughness"].to_numpy(dtype=np.float64)
+    cluster_signal = regime_signals["cluster"].to_numpy(dtype=np.float64)
+    multiscale_signal = regime_signals["multiscale"].to_numpy(dtype=np.float64)
+
+    def quantiles(values: np.ndarray) -> dict[str, float]:
+        finite = values[np.isfinite(values)]
+        if finite.size == 0:
+            return {"q33": 0.0, "q66": 0.0}
+        q33 = float(np.quantile(finite, 1.0 / 3.0))
+        q66 = float(np.quantile(finite, 2.0 / 3.0))
+        if q66 < q33:
+            q66 = q33
+        return {"q33": q33, "q66": q66}
+
+    return {
+        "bucket_method": "train_quantiles_33_66",
+        "signals": {
+            "roughness": {
+                "source_columns": [
+                    "idx_log_rv3_roughness_20",
+                    "call_log_rv3_roughness_20",
+                    "put_log_rv3_roughness_20",
+                ],
+                **quantiles(roughness_signal),
+            },
+            "cluster": {
+                "source_columns": [
+                    "idx_absret_acf_mean_1_8",
+                    "call_absret_acf_mean_1_8",
+                    "put_absret_acf_mean_1_8",
+                ],
+                **quantiles(cluster_signal),
+            },
+            "multiscale": {
+                "source_columns": [
+                    "idx_rv_scale_slope_3_8_24",
+                    "call_rv_scale_slope_3_8_24",
+                    "put_rv_scale_slope_3_8_24",
+                ],
+                **quantiles(multiscale_signal),
+            },
+        },
+    }
+
+
+def _bucketize_signal(values: pd.Series, *, q33: float, q66: float) -> np.ndarray:
+    series = values.to_numpy(dtype=np.float64)
+    if not np.isfinite(q33) or not np.isfinite(q66) or abs(q66 - q33) <= EPS:
+        return np.zeros(series.shape[0], dtype=np.int64)
+    buckets = np.zeros(series.shape[0], dtype=np.int64)
+    buckets[series >= q33] = 1
+    buckets[series >= q66] = 2
+    buckets[~np.isfinite(series)] = 0
+    return buckets
+
+
+def compute_market_texture_features_v2(df: pd.DataFrame) -> pd.DataFrame:
+    df = compute_market_texture_features_v1(df)
+    day_groups = list(df.groupby("trade_date", sort=False))
+    new_columns: dict[str, np.ndarray] = {}
+
+    def assign_column(name: str, indices: np.ndarray, values: np.ndarray) -> None:
+        if name not in new_columns:
+            new_columns[name] = np.zeros(len(df.index), dtype=np.float64)
+        new_columns[name][indices] = values
+
+    for _, group in day_groups:
+        day_index = group.index.to_numpy(dtype=np.int64)
+
+        for instrument in INSTRUMENTS:
+            sqret = group[f"{instrument}_sqret_1"].to_numpy(dtype=np.float64)
+            absret = group[f"{instrument}_absret_1"].to_numpy(dtype=np.float64)
+            logret = group[f"{instrument}_logret_1"].to_numpy(dtype=np.float64)
+            log_price = np.log(
+                np.clip(
+                    group[f"{instrument}_Close"].to_numpy(dtype=np.float64),
+                    a_min=EPS,
+                    a_max=None,
+                )
+            )
+
+            rv_3 = _rolling_sum_full_window(sqret, 3)
+            rv_8 = _rolling_sum_full_window(sqret, 8)
+            rv_24 = _rolling_sum_full_window(sqret, 24)
+            log_rv24 = _zero_before_first_valid(np.log1p(rv_24), _RV24_FIRST_VALID_INDEX)
+            rv_8_to_24 = _zero_before_first_valid(
+                rv_8 / np.maximum(rv_24, EPS),
+                _RV24_FIRST_VALID_INDEX,
+            )
+            rv_3_to_24 = _zero_before_first_valid(
+                rv_3 / np.maximum(rv_24, EPS),
+                _RV24_FIRST_VALID_INDEX,
+            )
+            rv_scale_slope = _zero_before_first_valid(
+                _vectorized_scale_slope(
+                    pd.Series(rv_3),
+                    pd.Series(rv_8),
+                    pd.Series(rv_24),
+                ),
+                _RV24_FIRST_VALID_INDEX,
+            )
+
+            absret_acf_5 = _rolling_mean_autocorr_full_window(absret, max_lag=5)
+            absret_acf_8 = _rolling_mean_autocorr_full_window(absret, max_lag=8)
+            sqret_acf_5 = _rolling_mean_autocorr_full_window(sqret, max_lag=5)
+            sqret_acf_8 = _rolling_mean_autocorr_full_window(sqret, max_lag=8)
+
+            log_rv3 = np.log1p(rv_3)
+            absret_mean3 = _rolling_mean_full_window(absret, 3)
+            log_rv3_roughness_8 = _zero_before_first_valid(
+                _rolling_roughness_full_window(log_rv3, 8),
+                _ROUGHNESS8_ON_RV3_FIRST_VALID_INDEX,
+            )
+            log_rv3_roughness_20 = _zero_before_first_valid(
+                _rolling_roughness_full_window(log_rv3, 20),
+                _ROUGHNESS20_ON_RV3_FIRST_VALID_INDEX,
+            )
+            absret_mean3_roughness_24 = _zero_before_first_valid(
+                _rolling_roughness_full_window(absret_mean3, 24),
+                _ROUGHNESS24_ON_ABSRET_MEAN3_FIRST_VALID_INDEX,
+            )
+
+            hurst_q1 = _zero_before_first_valid(
+                _rolling_generalized_hurst_full_window(log_price, q=1),
+                _FRACTAL_FIRST_VALID_INDEX,
+            )
+            hurst_q2 = _zero_before_first_valid(
+                _rolling_generalized_hurst_full_window(log_price, q=2),
+                _FRACTAL_FIRST_VALID_INDEX,
+            )
+            hurst_q3 = _zero_before_first_valid(
+                _rolling_generalized_hurst_full_window(log_price, q=3),
+                _FRACTAL_FIRST_VALID_INDEX,
+            )
+            delta_h_q1_q2 = hurst_q1 - hurst_q2
+            delta_h_q1_q3 = hurst_q1 - hurst_q3
+            dfa_alpha = _zero_before_first_valid(
+                _rolling_dfa_alpha_full_window(logret),
+                _FRACTAL_FIRST_VALID_INDEX,
+            )
+            mfdfa_width = np.maximum.reduce([hurst_q1, hurst_q2, hurst_q3]) - np.minimum.reduce(
+                [hurst_q1, hurst_q2, hurst_q3]
+            )
+
+            assign_column(f"{instrument}_log_rv_24", day_index, log_rv24)
+            assign_column(f"{instrument}_rv_8_to_24", day_index, rv_8_to_24)
+            assign_column(f"{instrument}_rv_3_to_24", day_index, rv_3_to_24)
+            assign_column(f"{instrument}_rv_scale_slope_3_8_24", day_index, rv_scale_slope)
+            assign_column(f"{instrument}_absret_acf_mean_1_5", day_index, absret_acf_5)
+            assign_column(f"{instrument}_absret_acf_mean_1_8", day_index, absret_acf_8)
+            assign_column(f"{instrument}_sqret_acf_mean_1_5", day_index, sqret_acf_5)
+            assign_column(f"{instrument}_sqret_acf_mean_1_8", day_index, sqret_acf_8)
+            assign_column(f"{instrument}_log_rv3_roughness_8", day_index, log_rv3_roughness_8)
+            assign_column(f"{instrument}_log_rv3_roughness_20", day_index, log_rv3_roughness_20)
+            assign_column(
+                f"{instrument}_absret_mean3_roughness_24",
+                day_index,
+                absret_mean3_roughness_24,
+            )
+            assign_column(f"{instrument}_hurst_q1_1m_30", day_index, hurst_q1)
+            assign_column(f"{instrument}_hurst_q2_1m_30", day_index, hurst_q2)
+            assign_column(f"{instrument}_hurst_q3_1m_30", day_index, hurst_q3)
+            assign_column(f"{instrument}_delta_h_q1_q2_1m_30", day_index, delta_h_q1_q2)
+            assign_column(f"{instrument}_delta_h_q1_q3_1m_30", day_index, delta_h_q1_q3)
+            assign_column(f"{instrument}_dfa_alpha_1m_30", day_index, dfa_alpha)
+            assign_column(f"{instrument}_mfdfa_width_1m_30", day_index, mfdfa_width)
+
+        for relation_column in RELATION_COLS_FOR_INSTABILITY:
+            abs_delta = group[f"{relation_column}_abs_delta"].to_numpy(dtype=np.float64)
+            assign_column(
+                f"{relation_column}_abs_delta_acf_mean_1_5",
+                day_index,
+                _rolling_mean_autocorr_full_window(abs_delta, max_lag=5),
+            )
+            assign_column(
+                f"{relation_column}_abs_delta_acf_mean_1_8",
+                day_index,
+                _rolling_mean_autocorr_full_window(abs_delta, max_lag=8),
+            )
+            assign_column(
+                f"{relation_column}_abs_delta_acf_mean_1_20",
+                day_index,
+                _rolling_mean_autocorr_full_window(abs_delta, max_lag=20),
+            )
+            assign_column(
+                f"{relation_column}_high_change_share_20",
+                day_index,
+                _rolling_high_change_share_full_window(
+                    abs_delta,
+                    history_window=_RELATIONAL_HIGH_CHANGE_HISTORY_WINDOW,
+                    share_window=_RELATIONAL_HIGH_CHANGE_SHARE_WINDOW,
+                ),
+            )
+            assign_column(
+                f"{relation_column}_top3_abs_delta_share_20",
+                day_index,
+                _rolling_top3_share_full_window(abs_delta, 20),
+            )
+            assign_column(
+                f"{relation_column}_high_change_run_length_20",
+                day_index,
+                _rolling_high_change_run_length(
+                    abs_delta,
+                    history_window=_RELATIONAL_HIGH_CHANGE_HISTORY_WINDOW,
+                    cap=_RELATIONAL_HIGH_CHANGE_SHARE_WINDOW,
+                ),
+            )
+
+    for name, values in new_columns.items():
+        df[name] = values
+
+    df["call_minus_idx_rv_scale_slope"] = (
+        df["call_rv_scale_slope_3_8_24"] - df["idx_rv_scale_slope_3_8_24"]
+    )
+    df["put_minus_idx_rv_scale_slope"] = (
+        df["put_rv_scale_slope_3_8_24"] - df["idx_rv_scale_slope_3_8_24"]
+    )
+    df["call_minus_put_rv_scale_slope"] = (
+        df["call_rv_scale_slope_3_8_24"] - df["put_rv_scale_slope_3_8_24"]
+    )
+    df["call_minus_idx_hurst_q2_1m_30"] = (
+        df["call_hurst_q2_1m_30"] - df["idx_hurst_q2_1m_30"]
+    )
+    df["put_minus_idx_hurst_q2_1m_30"] = (
+        df["put_hurst_q2_1m_30"] - df["idx_hurst_q2_1m_30"]
+    )
+    df["call_minus_put_hurst_q2_1m_30"] = (
+        df["call_hurst_q2_1m_30"] - df["put_hurst_q2_1m_30"]
+    )
+    df["call_minus_put_delta_h_q1_q3_1m_30"] = (
+        df["call_delta_h_q1_q3_1m_30"] - df["put_delta_h_q1_q3_1m_30"]
+    )
+    df["option_avg_hurst_q2_minus_idx"] = (
+        (df["call_hurst_q2_1m_30"] + df["put_hurst_q2_1m_30"]) / 2.0
+    ) - df["idx_hurst_q2_1m_30"]
+    df["option_mfdfa_width_imbalance"] = (
+        df["call_mfdfa_width_1m_30"] - df["put_mfdfa_width_1m_30"]
+    )
+
+    return df
+
+
+def _regime_signal_series(df: pd.DataFrame) -> dict[str, pd.Series]:
+    rounded = df[
+        [
+            "idx_log_rv3_roughness_20",
+            "call_log_rv3_roughness_20",
+            "put_log_rv3_roughness_20",
+            "idx_absret_acf_mean_1_8",
+            "call_absret_acf_mean_1_8",
+            "put_absret_acf_mean_1_8",
+            "idx_rv_scale_slope_3_8_24",
+            "call_rv_scale_slope_3_8_24",
+            "put_rv_scale_slope_3_8_24",
+        ]
+    ].round(_CSV_FLOAT_DECIMALS)
+    return {
+        "roughness": rounded[
+            [
+                "idx_log_rv3_roughness_20",
+                "call_log_rv3_roughness_20",
+                "put_log_rv3_roughness_20",
+            ]
+        ].mean(axis=1),
+        "cluster": rounded[
+            [
+                "idx_absret_acf_mean_1_8",
+                "call_absret_acf_mean_1_8",
+                "put_absret_acf_mean_1_8",
+            ]
+        ].mean(axis=1),
+        "multiscale": rounded[
+            [
+                "idx_rv_scale_slope_3_8_24",
+                "call_rv_scale_slope_3_8_24",
+                "put_rv_scale_slope_3_8_24",
+            ]
+        ].mean(axis=1),
+    }
+
+
+def compute_regime_features(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
+    train_frame = df.loc[df["split"] == "train"].copy()
+    thresholds = _compute_regime_thresholds(train_frame)
+    signals = _regime_signal_series(df)
+    valid_regime_rows = df["minute_index"].to_numpy(dtype=np.int64) >= _FRACTAL_FIRST_VALID_INDEX
+
+    regime_roughness_bucket = _bucketize_signal(
+        signals["roughness"],
+        q33=float(thresholds["signals"]["roughness"]["q33"]),
+        q66=float(thresholds["signals"]["roughness"]["q66"]),
+    )
+    regime_cluster_bucket = _bucketize_signal(
+        signals["cluster"],
+        q33=float(thresholds["signals"]["cluster"]["q33"]),
+        q66=float(thresholds["signals"]["cluster"]["q66"]),
+    )
+    regime_multiscale_bucket = _bucketize_signal(
+        signals["multiscale"],
+        q33=float(thresholds["signals"]["multiscale"]["q33"]),
+        q66=float(thresholds["signals"]["multiscale"]["q66"]),
+    )
+    regime_roughness_bucket[~valid_regime_rows] = 0
+    regime_cluster_bucket[~valid_regime_rows] = 0
+    regime_multiscale_bucket[~valid_regime_rows] = 0
+    df["regime_roughness_bucket"] = regime_roughness_bucket
+    df["regime_cluster_bucket"] = regime_cluster_bucket
+    df["regime_multiscale_bucket"] = regime_multiscale_bucket
+    df["regime_code"] = (
+        df["regime_roughness_bucket"].astype(np.int64) * 9
+        + df["regime_cluster_bucket"].astype(np.int64) * 3
+        + df["regime_multiscale_bucket"].astype(np.int64)
+    )
+    return df, thresholds
+
+
+def _get_v2_market_texture_feature_names() -> list[str]:
+    texture = list(_get_v1_market_texture_feature_names())
+    for instrument in INSTRUMENTS:
+        texture.extend(
+            [
+                f"{instrument}_log_rv_24",
+                f"{instrument}_rv_8_to_24",
+                f"{instrument}_rv_3_to_24",
+                f"{instrument}_rv_scale_slope_3_8_24",
+                f"{instrument}_absret_acf_mean_1_5",
+                f"{instrument}_absret_acf_mean_1_8",
+                f"{instrument}_sqret_acf_mean_1_5",
+                f"{instrument}_sqret_acf_mean_1_8",
+                f"{instrument}_log_rv3_roughness_8",
+                f"{instrument}_log_rv3_roughness_20",
+                f"{instrument}_absret_mean3_roughness_24",
+                f"{instrument}_hurst_q1_1m_30",
+                f"{instrument}_hurst_q2_1m_30",
+                f"{instrument}_hurst_q3_1m_30",
+                f"{instrument}_delta_h_q1_q2_1m_30",
+                f"{instrument}_delta_h_q1_q3_1m_30",
+                f"{instrument}_dfa_alpha_1m_30",
+                f"{instrument}_mfdfa_width_1m_30",
+            ]
+        )
+
+    texture.extend(
+        [
+            "call_minus_idx_rv_scale_slope",
+            "put_minus_idx_rv_scale_slope",
+            "call_minus_put_rv_scale_slope",
+            "call_minus_idx_hurst_q2_1m_30",
+            "put_minus_idx_hurst_q2_1m_30",
+            "call_minus_put_hurst_q2_1m_30",
+            "call_minus_put_delta_h_q1_q3_1m_30",
+            "option_avg_hurst_q2_minus_idx",
+            "option_mfdfa_width_imbalance",
+        ]
+    )
+
+    for relation_column in RELATION_COLS_FOR_INSTABILITY:
+        texture.extend(
+            [
+                f"{relation_column}_abs_delta_acf_mean_1_5",
+                f"{relation_column}_abs_delta_acf_mean_1_8",
+                f"{relation_column}_abs_delta_acf_mean_1_20",
+                f"{relation_column}_high_change_share_20",
+                f"{relation_column}_high_change_run_length_20",
+                f"{relation_column}_top3_abs_delta_share_20",
+            ]
+        )
+    return texture
+
+
+def _get_v2_regime_feature_names() -> list[str]:
+    return [
+        "regime_roughness_bucket",
+        "regime_cluster_bucket",
+        "regime_multiscale_bucket",
+        "regime_code",
+    ]
+
+
+def _get_v2_zero_warmup_specs() -> list[tuple[str, int]]:
+    specs: list[tuple[str, int]] = []
+    for instrument in INSTRUMENTS:
+        specs.extend(
+            [
+                (f"{instrument}_log_rv_24", _RV24_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_rv_8_to_24", _RV24_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_rv_3_to_24", _RV24_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_rv_scale_slope_3_8_24", _RV24_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_absret_acf_mean_1_5", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_absret_acf_mean_1_8", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_sqret_acf_mean_1_5", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_sqret_acf_mean_1_8", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_log_rv3_roughness_8", _ROUGHNESS8_ON_RV3_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_log_rv3_roughness_20", _ROUGHNESS20_ON_RV3_FIRST_VALID_INDEX - 1),
+                (
+                    f"{instrument}_absret_mean3_roughness_24",
+                    _ROUGHNESS24_ON_ABSRET_MEAN3_FIRST_VALID_INDEX - 1,
+                ),
+                (f"{instrument}_hurst_q1_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_hurst_q2_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_hurst_q3_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_delta_h_q1_q2_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_delta_h_q1_q3_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_dfa_alpha_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{instrument}_mfdfa_width_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+            ]
+        )
+
+    specs.extend(
+        [
+            ("call_minus_idx_rv_scale_slope", _RV24_FIRST_VALID_INDEX - 1),
+            ("put_minus_idx_rv_scale_slope", _RV24_FIRST_VALID_INDEX - 1),
+            ("call_minus_put_rv_scale_slope", _RV24_FIRST_VALID_INDEX - 1),
+            ("call_minus_idx_hurst_q2_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+            ("put_minus_idx_hurst_q2_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+            ("call_minus_put_hurst_q2_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+            ("call_minus_put_delta_h_q1_q3_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
+            ("option_avg_hurst_q2_minus_idx", _FRACTAL_FIRST_VALID_INDEX - 1),
+            ("option_mfdfa_width_imbalance", _FRACTAL_FIRST_VALID_INDEX - 1),
+        ]
+    )
+
+    for relation_column in RELATION_COLS_FOR_INSTABILITY:
+        specs.extend(
+            [
+                (f"{relation_column}_abs_delta_acf_mean_1_5", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{relation_column}_abs_delta_acf_mean_1_8", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (f"{relation_column}_abs_delta_acf_mean_1_20", _FRACTAL_FIRST_VALID_INDEX - 1),
+                (
+                    f"{relation_column}_high_change_share_20",
+                    _RELATIONAL_HIGH_CHANGE_SHARE_FIRST_VALID_INDEX - 1,
+                ),
+                (
+                    f"{relation_column}_high_change_run_length_20",
+                    _RELATIONAL_HIGH_CHANGE_EVENT_FIRST_VALID_INDEX - 1,
+                ),
+                (f"{relation_column}_top3_abs_delta_share_20", 18),
+            ]
+        )
+    return specs
+
+
+def _get_all_engineered_numeric_cols_v2() -> list[str]:
+    local = [f"{instrument}_{name}" for instrument in INSTRUMENTS for name in LOCAL_STATE_FEATURE_NAMES]
+    cross = [f"{prefix}_{name}" for _, _, prefix in CROSS_PAIRS for name in CROSS_RELATION_NAMES]
+    calendar = ["dte_numeric", "dte_inverse", "weekday_numeric"]
+    return local + cross + _get_v2_market_texture_feature_names() + calendar
+
+
+def compute_zscore_features_v2(df: pd.DataFrame) -> pd.DataFrame:
+    for column in _get_all_engineered_numeric_cols_v2():
+        if column in df.columns:
+            df[f"z_{column}"] = compute_causal_zscore(df[column])
+    return df
+
+
+def _get_zscore_feature_names_v2() -> list[str]:
+    return [f"z_{column}" for column in _get_all_engineered_numeric_cols_v2()]
+
+
+def _get_default_model_feature_columns_v2() -> list[str]:
+    excluded_default_zscores = {"z_weekday_numeric"}
+    zscore_columns = [
         column
-        for column in v1_manifest["default_model_feature_columns"]
-        if column in df.columns
+        for column in _get_zscore_feature_names_v2()
+        if column not in excluded_default_zscores
     ]
-    local_state_z = [
-        f"z_{column}"
-        for column in source_manifest["feature_groups"]["local_state_features"]
-        if f"z_{column}" in df.columns
-    ]
-    cross_relation_z = [
-        f"z_{column}"
-        for column in source_manifest["feature_groups"]["cross_relation_features"]
-        if f"z_{column}" in df.columns
-    ]
-    calendar_columns = [
-        "z_dte_numeric",
-        "z_dte_inverse",
+    binary_columns = [
         "is_expiry_day",
         "is_near_expiry",
         "weekday_1",
@@ -706,515 +980,573 @@ def _build_feature_sets(
         "weekday_4",
         "weekday_5",
     ]
+    return zscore_columns + binary_columns
 
-    v1_safe_texture = [
-        column
-        for column in v1_default
-        if column not in set(local_state_z)
-        and column not in set(cross_relation_z)
-        and column not in set(calendar_columns)
-        and "roughness" not in column.lower()
-    ]
 
-    multiscale_columns = [
-        column
-        for column in source_default
-        if any(
-            needle in column
-            for needle in (
-                "log_rv_24",
-                "rv_8_to_24",
-                "rv_3_to_24",
-                "rv_scale_slope_3_8_24",
-                "minus_idx_rv_scale_slope",
-                "minus_put_rv_scale_slope",
-                "minus_call_rv_scale_slope",
-            )
-        )
-    ]
-    acf_cluster_columns = [
-        column
-        for column in source_default
-        if "acf_mean" in column and "abs_delta" not in column
-    ]
-    cross_instability_columns = [
-        column
-        for column in source_default
-        if any(
-            needle in column
-            for needle in (
-                "_abs_delta_mean_5",
-                "_abs_delta_mean_20",
-                "_instability_shock_20",
-                "_high_change_share_20",
-                "_high_change_run_length_20",
-            )
-        )
-    ]
-    formal_fractal_columns = [
-        column
-        for column in source_default
-        if any(
-            needle in column
-            for needle in ("hurst", "delta_h", "dfa_alpha", "mfdfa_width")
-        )
-    ]
+def _get_audit_columns_v2(df: pd.DataFrame) -> list[str]:
+    model_columns = set(_get_default_model_feature_columns_v2())
+    label_columns = set(_get_label_columns())
+    identity_columns = {"DateTime", "trade_date", "minute_index", "split"}
+    regime_columns = set(_get_v2_regime_feature_names())
+    special_columns = model_columns | label_columns | identity_columns | regime_columns
+    return [column for column in df.columns if column not in special_columns]
 
-    compact_base = _sorted_unique(
-        local_state_z + cross_relation_z + v1_safe_texture + calendar_columns
-    )
-    compact_plus_multiscale = _sorted_unique(compact_base + multiscale_columns)
-    compact_plus_acf_cluster = _sorted_unique(compact_base + acf_cluster_columns)
-    compact_plus_cross_instability = _sorted_unique(compact_base + cross_instability_columns)
-    compact_plus_formal_fractal = _sorted_unique(compact_base + formal_fractal_columns)
-    compact_plus_repaired_roughness = _sorted_unique(
-        compact_base + repaired_roughness_z_columns + repaired_roughness_raw_columns
-    )
-    full_gated_default = _sorted_unique(
-        compact_base
-        + multiscale_columns
-        + acf_cluster_columns
-        + cross_instability_columns
-        + regime_columns
-    )
+
+def build_feature_manifest_v2(df: pd.DataFrame) -> dict[str, Any]:
+    market_texture = _get_v2_market_texture_feature_names()
+    regime_features = _get_v2_regime_feature_names()
+    zscore_features = _get_zscore_feature_names_v2()
+    labels = _get_label_columns()
+    default_columns = _get_default_model_feature_columns_v2()
+    audit_columns = _get_audit_columns_v2(df)
+
+    split_ranges = {
+        split: {"start": start.isoformat(), "end": end.isoformat()}
+        for split, (start, end) in SPLIT_RANGES.items()
+    }
 
     return {
-        "legacy_v2_default": source_default,
-        "v1_subset_only": v1_default,
-        "compact_base": compact_base,
-        "compact_plus_multiscale": compact_plus_multiscale,
-        "compact_plus_acf_cluster": compact_plus_acf_cluster,
-        "compact_plus_cross_instability": compact_plus_cross_instability,
-        "compact_plus_formal_fractal": compact_plus_formal_fractal,
-        "compact_plus_repaired_roughness": compact_plus_repaired_roughness,
-        "full_gated_default": full_gated_default,
+        "feature_groups": {
+            "local_state_features": sorted(_get_local_state_feature_names()),
+            "cross_relation_features": sorted(_get_cross_relation_feature_names()),
+            "market_texture_features": sorted(market_texture),
+            "regime_features": sorted(regime_features),
+            "calendar_expiry_features": sorted(_get_calendar_expiry_feature_names()),
+            "zscore_features": sorted(zscore_features),
+            "labels": sorted(labels),
+            "audit_columns": sorted(audit_columns),
+        },
+        "default_model_feature_columns": sorted(default_columns),
+        "label_columns": sorted(labels),
+        "split_ranges": split_ranges,
     }
 
 
-def _manifest_feature_groups(
-    *,
-    source_manifest: dict[str, Any],
-    repaired_roughness_raw_columns: list[str],
-    repaired_roughness_z_columns: list[str],
-    regime_columns: list[str],
-) -> dict[str, list[str]]:
-    local_state_z = [
-        f"z_{column}"
-        for column in source_manifest["feature_groups"]["local_state_features"]
-    ]
-    cross_relation_z = [
-        f"z_{column}"
-        for column in source_manifest["feature_groups"]["cross_relation_features"]
-    ]
-    multiscale = [
-        column
-        for column in source_manifest["default_model_feature_columns"]
-        if any(
-            needle in column
-            for needle in (
-                "log_rv_24",
-                "rv_8_to_24",
-                "rv_3_to_24",
-                "rv_scale_slope_3_8_24",
-                "minus_idx_rv_scale_slope",
-                "minus_put_rv_scale_slope",
-                "minus_call_rv_scale_slope",
-            )
-        )
-    ]
-    acf_cluster = [
-        column
-        for column in source_manifest["default_model_feature_columns"]
-        if "acf_mean" in column and "abs_delta" not in column
-    ]
-    cross_instability = [
-        column
-        for column in source_manifest["default_model_feature_columns"]
-        if any(
-            needle in column
-            for needle in (
-                "_abs_delta_mean_5",
-                "_abs_delta_mean_20",
-                "_instability_shock_20",
-                "_high_change_share_20",
-                "_high_change_run_length_20",
-            )
-        )
-    ]
-    formal_fractal = [
-        column
-        for column in source_manifest["default_model_feature_columns"]
-        if any(
-            needle in column
-            for needle in ("hurst", "delta_h", "dfa_alpha", "mfdfa_width")
-        )
-    ]
-    legacy_roughness = [
-        column
-        for column in source_manifest["default_model_feature_columns"]
-        if "roughness" in column.lower()
-    ]
-    return {
-        "local_state_z_features": sorted(local_state_z),
-        "cross_relation_z_features": sorted(cross_relation_z),
-        "multiscale_z_features": sorted(multiscale),
-        "acf_cluster_z_features": sorted(acf_cluster),
-        "cross_instability_z_features": sorted(cross_instability),
-        "formal_fractal_z_features": sorted(formal_fractal),
-        "legacy_roughness_z_features": sorted(legacy_roughness),
-        "repaired_roughness_raw_features": sorted(repaired_roughness_raw_columns),
-        "repaired_roughness_z_features": sorted(repaired_roughness_z_columns),
-        "regime_features": sorted(regime_columns),
-        "calendar_features": sorted(
-            [
-                "z_dte_numeric",
-                "z_dte_inverse",
-                "is_expiry_day",
-                "is_near_expiry",
-                "weekday_1",
-                "weekday_2",
-                "weekday_3",
-                "weekday_4",
-                "weekday_5",
-            ]
-        ),
-        "labels": sorted(
-            [
-                "call_label",
-                "put_label",
-                "idx_label_fixed",
-                "call_label_fixed",
-                "put_label_fixed",
-                "call_label_dynamic_dte_time",
-                "put_label_dynamic_dte_time",
-                "idx_label_dynamic_dte_time",
-                "call_label_dynamic_rv",
-                "put_label_dynamic_rv",
-                "idx_label_dynamic_rv",
-                "call_label_dynamic_combined",
-                "put_label_dynamic_combined",
-                "idx_label_dynamic_combined",
-            ]
-        ),
-    }
+def write_regime_thresholds(output_root: Path, thresholds: dict[str, Any]) -> None:
+    path = output_root / REGIME_THRESHOLDS_FILENAME
+    path.write_text(json.dumps(thresholds, indent=2), encoding="utf-8")
 
 
-def build_repaired_feature_manifest(
-    df: pd.DataFrame,
+def write_split_exports(
+    output_root: Path,
     *,
-    source_manifest: dict[str, Any],
-    v1_manifest: dict[str, Any],
-    repaired_roughness_raw_columns: list[str],
-    repaired_roughness_z_columns: list[str],
-    regime_columns: list[str],
-    feature_sets: dict[str, list[str]],
-    pruning: dict[str, Any],
-    clip_thresholds: dict[str, dict[str, float]],
-    label_metadata: dict[str, Any],
-    fixed_label_metadata: dict[str, Any],
+    manifest: dict[str, Any],
+    thresholds: dict[str, Any],
     regime_thresholds: dict[str, Any],
-    source_root: Path,
-) -> dict[str, Any]:
-    default_columns = pruning["full_gated_default"]["pruned_columns"]
-    all_model_columns = _sorted_unique(
-        [column for columns in feature_sets.values() for column in columns]
+) -> None:
+    split_root = output_root / SPLIT_EXPORTS_DIRNAME
+    split_root.mkdir(parents=True, exist_ok=True)
+    split_dirs = {
+        split_name: split_root / split_name for split_name in ("train", "validation", "test")
+    }
+    for split_dir in split_dirs.values():
+        split_dir.mkdir(parents=True, exist_ok=True)
+
+    day_dirs = sorted(
+        path for path in output_root.iterdir() if path.is_dir() and path.name[:1].isdigit()
     )
-    family_map = _build_feature_family_map(all_model_columns)
-    feature_groups = _manifest_feature_groups(
-        source_manifest=source_manifest,
-        repaired_roughness_raw_columns=repaired_roughness_raw_columns,
-        repaired_roughness_z_columns=repaired_roughness_z_columns,
-        regime_columns=regime_columns,
+    handles: dict[str, Any] = {}
+    writers: dict[str, csv.DictWriter] = {}
+    try:
+        for split_name, split_dir in split_dirs.items():
+            handle = (split_dir / FEATURES_FILENAME).open("w", encoding="utf-8", newline="")
+            handles[split_name] = handle
+
+        header: list[str] | None = None
+        for day_dir in day_dirs:
+            with (day_dir / FEATURES_FILENAME).open("r", encoding="utf-8", newline="") as source_handle:
+                reader = csv.DictReader(source_handle)
+                if header is None:
+                    header = list(reader.fieldnames or [])
+                    for split_name, handle in handles.items():
+                        writer = csv.DictWriter(handle, fieldnames=header)
+                        writer.writeheader()
+                        writers[split_name] = writer
+                for row in reader:
+                    split_name = row.get("split", "")
+                    if split_name in writers:
+                        writers[split_name].writerow(row)
+    finally:
+        for handle in handles.values():
+            handle.close()
+
+    for split_dir in split_dirs.values():
+        write_manifest(split_dir, manifest)
+        write_label_thresholds(split_dir, thresholds)
+        write_regime_thresholds(split_dir, regime_thresholds)
+
+
+def build_feature_dataset_v2(
+    input_root: Path,
+    output_root: Path,
+    *,
+    expected_day_count: int = 488,
+) -> dict[str, Any]:
+    print("[build-v2] loading merged chronological frame...")
+    df = load_merged_chronological_frame(input_root)
+    df = df.sort_values(["trade_date", "minute_index"], kind="stable").reset_index(drop=True)
+
+    print("[build-v2] computing local state features...")
+    df = compute_local_state_features(df)
+
+    print("[build-v2] computing cross relation features...")
+    df = compute_cross_relation_features(df)
+
+    print("[build-v2] computing V2 market texture and fractal features...")
+    df = compute_market_texture_features_v2(df)
+
+    print("[build-v2] computing calendar and expiry features...")
+    df = compute_calendar_expiry_features(df)
+
+    print("[build-v2] assigning splits...")
+    df = assign_splits(df)
+
+    print("[build-v2] computing labels...")
+    df, thresholds = compute_labels(df)
+
+    print("[build-v2] computing train-derived regime buckets...")
+    df, regime_thresholds = compute_regime_features(df)
+
+    print("[build-v2] computing V2 z-score features...")
+    df = compute_zscore_features_v2(df)
+
+    print("[build-v2] writing per-day feature files...")
+    write_per_day_features(df, output_root)
+
+    print("[build-v2] building manifest and split exports...")
+    manifest = build_feature_manifest_v2(df)
+    write_manifest(output_root, manifest)
+    write_label_thresholds(output_root, thresholds)
+    write_regime_thresholds(output_root, regime_thresholds)
+    write_build_summary(output_root, df)
+    write_split_exports(
+        output_root,
+        manifest=manifest,
+        thresholds=thresholds,
+        regime_thresholds=regime_thresholds,
     )
 
-    return {
-        "source_dataset_root": str(source_root),
-        "feature_groups": feature_groups,
-        "feature_set_columns": feature_sets,
-        "feature_set_pruning": pruning,
-        "default_model_feature_columns": default_columns,
-        "legacy_v2_default_columns": list(source_manifest["default_model_feature_columns"]),
-        "v1_default_columns": [
-            column
-            for column in v1_manifest["default_model_feature_columns"]
-            if column in df.columns
-        ],
-        "feature_family_map": family_map,
-        "train_only_clipping": clip_thresholds,
-        "dynamic_labeling": label_metadata,
-        "fixed_labeling": fixed_label_metadata,
-        "regime_thresholds_file": REPAIRED_REGIME_THRESHOLDS_FILENAME,
-        "split_ranges": {
-            split: {"start": window[0].isoformat(), "end": window[1].isoformat()}
-            for split, window in SPLIT_RANGES.items()
-        },
-        "source_artifact_hashes": {
-            artifact_name: _sha256_file(source_root / artifact_name)
-            for artifact_name in (
-                FEATURE_MANIFEST_FILENAME,
-                LABEL_THRESHOLDS_FILENAME,
-                VERIFICATION_REPORT_FILENAME,
-                FREEZE_REPORT_FILENAME,
-            )
-            if (source_root / artifact_name).exists()
-        },
-        "source_regime_thresholds_sha256": _sha256_file(
-            source_root / REPAIRED_REGIME_THRESHOLDS_FILENAME.replace("_v2_repaired", "_v2")
-        )
-        if (source_root / "_v2_regime_thresholds.json").exists()
-        else None,
-        "repaired_regime_thresholds_summary": regime_thresholds,
+    print("[build-v2] verifying written V2 feature dataset...")
+    verification_report = verify_feature_dataset_v2(
+        output_root=output_root,
+        expected_day_count=expected_day_count,
+    )
+    if verification_report["issues"]:
+        raise RuntimeError(f"V2 feature dataset verification failed: {verification_report['summary']}")
+
+    summary = {
+        "days": int(df["trade_date"].nunique()),
+        "total_rows": int(len(df.index)),
+        "train_rows": int((df["split"] == "train").sum()),
+        "validation_rows": int((df["split"] == "validation").sum()),
+        "test_rows": int((df["split"] == "test").sum()),
+        "total_columns": int(len(df.columns)),
+        "local_state_features": int(len(manifest["feature_groups"]["local_state_features"])),
+        "cross_relation_features": int(len(manifest["feature_groups"]["cross_relation_features"])),
+        "market_texture_features": int(len(manifest["feature_groups"]["market_texture_features"])),
+        "regime_features": int(len(manifest["feature_groups"]["regime_features"])),
+        "calendar_expiry_features": int(len(manifest["feature_groups"]["calendar_expiry_features"])),
+        "zscore_features": int(len(manifest["feature_groups"]["zscore_features"])),
+        "default_model_feature_columns": int(len(manifest["default_model_feature_columns"])),
+        "tau_call": float(thresholds["tau_call"]),
+        "tau_put": float(thresholds["tau_put"]),
+        "verification_issues": int(verification_report["summary"]["issues_count"]),
     }
+    print(
+        f"[build-v2] done: {summary['days']} days, {summary['total_rows']} rows, "
+        f"{summary['total_columns']} columns"
+    )
+    return {
+        "summary": summary,
+        "manifest": manifest,
+        "thresholds": thresholds,
+        "regime_thresholds": regime_thresholds,
+        "verification_report": verification_report,
+    }
+
+
+def _compare_frames_exact(left: pd.DataFrame, right: pd.DataFrame) -> bool:
+    if list(left.columns) != list(right.columns):
+        return False
+    return left.reset_index(drop=True).equals(right.reset_index(drop=True))
 
 
 def verify_feature_dataset_v2(
-    output_root: Path = CANONICAL_V2_REPAIRED_DATASET_ROOT,
+    output_root: Path,
+    *,
+    expected_day_count: int = 488,
 ) -> dict[str, Any]:
     issues: list[str] = []
-    day_dirs = _feature_day_dirs(output_root)
-    if len(day_dirs) != 488:
-        issues.append(f"Expected 488 day folders, found {len(day_dirs)}")
+    day_dirs = sorted(
+        path for path in output_root.iterdir() if path.is_dir() and path.name[:1].isdigit()
+    )
+    if len(day_dirs) != expected_day_count:
+        issues.append(f"Expected {expected_day_count} day folders, found {len(day_dirs)}")
 
     manifest_path = output_root / FEATURE_MANIFEST_FILENAME
     thresholds_path = output_root / LABEL_THRESHOLDS_FILENAME
-    verification_path = output_root / VERIFICATION_REPORT_FILENAME
-    regime_thresholds_path = output_root / REPAIRED_REGIME_THRESHOLDS_FILENAME
-    for artifact in (
-        manifest_path,
-        thresholds_path,
-        regime_thresholds_path,
-    ):
-        if not artifact.exists():
-            issues.append(f"Missing artifact: {artifact.name}")
+    regime_thresholds_path = output_root / REGIME_THRESHOLDS_FILENAME
+    if not manifest_path.exists():
+        issues.append(f"Missing feature manifest: {manifest_path}")
+    if not thresholds_path.exists():
+        issues.append(f"Missing label thresholds: {thresholds_path}")
+    if not regime_thresholds_path.exists():
+        issues.append(f"Missing regime thresholds: {regime_thresholds_path}")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
+    thresholds = json.loads(thresholds_path.read_text(encoding="utf-8")) if thresholds_path.exists() else {}
+    regime_thresholds = (
+        json.loads(regime_thresholds_path.read_text(encoding="utf-8"))
+        if regime_thresholds_path.exists()
+        else {}
+    )
 
     total_rows = 0
-    split_counts: dict[str, int] = {split: 0 for split in SPLIT_ORDER}
     frames: list[pd.DataFrame] = []
-    allowed_missing = [
-        "call_next_ret",
-        "put_next_ret",
-        "idx_next_ret",
-        "call_label",
-        "put_label",
-        "idx_label_fixed",
-        "call_label_fixed",
-        "put_label_fixed",
-        "call_label_dynamic_dte_time",
-        "put_label_dynamic_dte_time",
-        "idx_label_dynamic_dte_time",
-        "call_label_dynamic_rv",
-        "put_label_dynamic_rv",
-        "idx_label_dynamic_rv",
-        "call_label_dynamic_combined",
-        "put_label_dynamic_combined",
-        "idx_label_dynamic_combined",
-    ]
+    required_identity_columns = {"DateTime", "trade_date", "minute_index", "split"}
+    required_regime_columns = set(_get_v2_regime_feature_names())
+    required_v2_texture_columns = set(_get_v2_market_texture_feature_names())
+
     for day_dir in day_dirs:
         feature_path = day_dir / FEATURES_FILENAME
         if not feature_path.exists():
             issues.append(f"{day_dir.name}: missing {FEATURES_FILENAME}")
             continue
-        day_frame = pd.read_csv(feature_path, dtype={"DateTime": "string"})
-        total_rows += int(day_frame.shape[0])
-        frames.append(day_frame)
-        if day_frame.shape[0] != 301:
-            issues.append(f"{day_dir.name}: expected 301 rows, found {day_frame.shape[0]}")
+
+        df = pd.read_csv(feature_path, dtype={"DateTime": "string"})
+        total_rows += len(df.index)
+        frames.append(df)
+
+        missing_identity = sorted(required_identity_columns - set(df.columns))
+        if missing_identity:
+            issues.append(f"{day_dir.name}: missing required identity columns {missing_identity}")
             continue
-        if "trade_date" not in day_frame.columns or not day_frame["trade_date"].astype(str).eq(day_dir.name).all():
+
+        if len(df.index) != EXPECTED_MINUTES_PER_DAY:
+            issues.append(f"{day_dir.name}: expected {EXPECTED_MINUTES_PER_DAY} rows, found {len(df.index)}")
+
+        if not df["trade_date"].astype(str).eq(day_dir.name).all():
             issues.append(f"{day_dir.name}: trade_date values do not match folder name")
-        if "minute_index" not in day_frame.columns or day_frame["minute_index"].tolist() != list(range(301)):
+        if df["minute_index"].tolist() != list(range(EXPECTED_MINUTES_PER_DAY)):
             issues.append(f"{day_dir.name}: minute_index is not 0..300")
-        split_value = str(day_frame["split"].iloc[0])
-        if split_value not in split_counts:
-            issues.append(f"{day_dir.name}: unexpected split {split_value}")
+
+        for label_column in ("call_next_ret", "put_next_ret", "call_label", "put_label"):
+            if label_column not in df.columns:
+                issues.append(f"{day_dir.name}: missing {label_column}")
+                continue
+            na_mask = df[label_column].isna()
+            if int(na_mask.sum()) != 1:
+                issues.append(f"{day_dir.name}: {label_column} has {int(na_mask.sum())} NaN values (expected 1)")
+            if not bool(na_mask.iloc[-1]):
+                issues.append(f"{day_dir.name}: {label_column} NaN is not on final row")
+
+        split_values = set(df["split"].astype(str).unique())
+        if len(split_values) != 1:
+            issues.append(f"{day_dir.name}: expected exactly one split value, found {sorted(split_values)}")
         else:
-            split_counts[split_value] += int(day_frame.shape[0])
-        for column in allowed_missing:
-            if column not in day_frame.columns:
-                issues.append(f"{day_dir.name}: missing label column {column}")
+            actual_split = next(iter(split_values))
+            expected_split = _split_for_date(date.fromisoformat(day_dir.name))
+            if actual_split != expected_split:
+                issues.append(f"{day_dir.name}: split={actual_split}, expected {expected_split}")
+
+        missing_v2_texture = sorted(required_v2_texture_columns - set(df.columns))
+        if missing_v2_texture:
+            issues.append(f"{day_dir.name}: missing V2 texture columns {missing_v2_texture[:5]}")
+        missing_regime = sorted(required_regime_columns - set(df.columns))
+        if missing_regime:
+            issues.append(f"{day_dir.name}: missing regime columns {missing_regime}")
+
+        if manifest:
+            default_columns = manifest.get("default_model_feature_columns", [])
+            for column in default_columns:
+                if column not in df.columns:
+                    issues.append(f"{day_dir.name}: missing default model column {column}")
+                    continue
+                values = pd.to_numeric(df[column], errors="coerce")
+                if not np.isfinite(values).all():
+                    issues.append(f"{day_dir.name}: {column} has non-finite values")
+
+            for group_name, columns in manifest.get("feature_groups", {}).items():
+                if group_name in {"labels", "audit_columns"}:
+                    continue
+                missing_group_columns = [column for column in columns if column not in df.columns]
+                if missing_group_columns:
+                    issues.append(
+                        f"{day_dir.name}: missing columns from {group_name}: {missing_group_columns[:5]}"
+                    )
+                for column in columns:
+                    if column not in df.columns:
+                        continue
+                    values = pd.to_numeric(df[column], errors="coerce")
+                    if not np.isfinite(values).all():
+                        issues.append(f"{day_dir.name}: {column} has non-finite values")
+
+        weekday_columns = [f"weekday_{weekday}" for weekday in range(1, 6)]
+        if not df[weekday_columns].sum(axis=1).eq(1).all():
+            issues.append(f"{day_dir.name}: weekday one-hot rows do not sum to 1")
+
+        if {"call_DTE", "put_DTE", "dte_numeric", "dte_inverse"} <= set(df.columns):
+            call_dte = pd.to_numeric(df["call_DTE"], errors="coerce")
+            put_dte = pd.to_numeric(df["put_DTE"], errors="coerce")
+            dte_numeric = pd.to_numeric(df["dte_numeric"], errors="coerce")
+            if not call_dte.equals(put_dte):
+                issues.append(f"{day_dir.name}: call_DTE and put_DTE mismatch")
+            if not dte_numeric.equals(call_dte.astype(dte_numeric.dtype)):
+                issues.append(f"{day_dir.name}: dte_numeric does not match source DTE")
+            expected_inverse = 1.0 / (dte_numeric + 1.0)
+            if not np.allclose(df["dte_inverse"], expected_inverse):
+                issues.append(f"{day_dir.name}: dte_inverse mismatch")
+
+        for instrument in INSTRUMENTS:
+            for first_row_column in (
+                f"{instrument}_logret_1",
+                f"{instrument}_absret_1",
+                f"{instrument}_sqret_1",
+            ):
+                if float(df.loc[0, first_row_column]) != 0.0:
+                    issues.append(f"{day_dir.name}: {first_row_column} first row != 0")
+
+        for column, last_insufficient_index in _get_v2_zero_warmup_specs():
+            if column not in df.columns:
                 continue
-            missing_mask = day_frame[column].isna()
-            missing_count = int(missing_mask.sum())
-            if missing_count != 1:
+            warmup_values = pd.to_numeric(
+                df.loc[:last_insufficient_index, column],
+                errors="coerce",
+            )
+            if not np.allclose(warmup_values.to_numpy(dtype=np.float64), 0.0, atol=1e-12):
                 issues.append(
-                    f"{day_dir.name}: {column} has {missing_count} NaN values (expected 1)"
+                    f"{day_dir.name}: {column} warmup rows 0..{last_insufficient_index} are not all zero"
                 )
+
+        for regime_column in _get_v2_regime_feature_names():
+            if regime_column not in df.columns:
                 continue
-            if not bool(missing_mask.iloc[-1]):
-                issues.append(f"{day_dir.name}: {column} NaN row is not the final row")
+            if not pd.to_numeric(df.loc[: _FRACTAL_FIRST_VALID_INDEX - 1, regime_column], errors="coerce").eq(0).all():
+                issues.append(
+                    f"{day_dir.name}: {regime_column} warmup rows 0..{_FRACTAL_FIRST_VALID_INDEX - 1} are not neutral"
+                )
 
-    expected_split_counts = {"train": 102641, "validation": 21973, "test": 22274}
-    if split_counts != expected_split_counts:
-        issues.append(
-            f"Split counts mismatch: expected {expected_split_counts}, found {split_counts}"
+        for left, right, prefix in TEXTURE_PAIRS:
+            if not np.allclose(
+                df[f"{prefix}_log_rv20"],
+                df[f"{left}_log_rv_20"] - df[f"{right}_log_rv_20"],
+                equal_nan=True,
+            ):
+                issues.append(f"{day_dir.name}: {prefix}_log_rv20 mismatch")
+            if not np.allclose(
+                df[f"{prefix}_absret_roughness_20"],
+                df[f"{left}_absret_roughness_20"] - df[f"{right}_absret_roughness_20"],
+                equal_nan=True,
+            ):
+                issues.append(f"{day_dir.name}: {prefix}_absret_roughness_20 mismatch")
+
+        if not np.allclose(
+            df["call_minus_idx_rv_scale_slope"],
+            df["call_rv_scale_slope_3_8_24"] - df["idx_rv_scale_slope_3_8_24"],
+            equal_nan=True,
+        ):
+            issues.append(f"{day_dir.name}: call_minus_idx_rv_scale_slope mismatch")
+        if not np.allclose(
+            df["put_minus_idx_rv_scale_slope"],
+            df["put_rv_scale_slope_3_8_24"] - df["idx_rv_scale_slope_3_8_24"],
+            equal_nan=True,
+        ):
+            issues.append(f"{day_dir.name}: put_minus_idx_rv_scale_slope mismatch")
+        if not np.allclose(
+            df["call_minus_put_rv_scale_slope"],
+            df["call_rv_scale_slope_3_8_24"] - df["put_rv_scale_slope_3_8_24"],
+            equal_nan=True,
+        ):
+            issues.append(f"{day_dir.name}: call_minus_put_rv_scale_slope mismatch")
+        if not np.allclose(
+            df["option_avg_hurst_q2_minus_idx"],
+            ((df["call_hurst_q2_1m_30"] + df["put_hurst_q2_1m_30"]) / 2.0) - df["idx_hurst_q2_1m_30"],
+            equal_nan=True,
+        ):
+            issues.append(f"{day_dir.name}: option_avg_hurst_q2_minus_idx mismatch")
+        if not np.allclose(
+            df["option_mfdfa_width_imbalance"],
+            df["call_mfdfa_width_1m_30"] - df["put_mfdfa_width_1m_30"],
+            equal_nan=True,
+        ):
+            issues.append(f"{day_dir.name}: option_mfdfa_width_imbalance mismatch")
+
+        for relation_column in RELATION_COLS_FOR_INSTABILITY:
+            expected_abs_delta = df[relation_column].diff().abs().fillna(0.0)
+            if not np.allclose(
+                df[f"{relation_column}_abs_delta"],
+                expected_abs_delta,
+                equal_nan=True,
+            ):
+                issues.append(f"{day_dir.name}: {relation_column}_abs_delta mismatch")
+
+        bucket_columns = [
+            "regime_roughness_bucket",
+            "regime_cluster_bucket",
+            "regime_multiscale_bucket",
+        ]
+        for column in bucket_columns:
+            values = pd.to_numeric(df[column], errors="coerce")
+            if not values.isin([0, 1, 2]).all():
+                issues.append(f"{day_dir.name}: {column} outside 0/1/2")
+        expected_regime_code = (
+            df["regime_roughness_bucket"].astype(np.int64) * 9
+            + df["regime_cluster_bucket"].astype(np.int64) * 3
+            + df["regime_multiscale_bucket"].astype(np.int64)
         )
+        if not np.array_equal(df["regime_code"].to_numpy(dtype=np.int64), expected_regime_code.to_numpy(dtype=np.int64)):
+            issues.append(f"{day_dir.name}: regime_code mismatch")
 
-    if frames:
-        frame = pd.concat(frames, ignore_index=True)
-        if "call_label_fixed" in frame.columns and not frame["call_label_fixed"].fillna(-9999.0).equals(
-            frame["call_label"].fillna(-9999.0)
+    combined = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if thresholds and not combined.empty:
+        train_mask = combined["split"] == "train"
+        expected_train_rows = int(train_mask.sum())
+        if int(thresholds.get("train_rows", -1)) != expected_train_rows:
+            issues.append(
+                f"thresholds: train_rows={thresholds.get('train_rows')}, expected {expected_train_rows}"
+            )
+        expected_tau_call = float(
+            np.percentile(combined.loc[train_mask, "call_next_ret"].abs().dropna(), 33.0)
+        )
+        expected_tau_put = float(
+            np.percentile(combined.loc[train_mask, "put_next_ret"].abs().dropna(), 33.0)
+        )
+        if not math.isclose(
+            float(thresholds.get("tau_call", np.nan)),
+            expected_tau_call,
+            rel_tol=0.0,
+            abs_tol=1e-9,
         ):
-            issues.append("call_label_fixed does not match legacy call_label")
-        if "put_label_fixed" in frame.columns and not frame["put_label_fixed"].fillna(-9999.0).equals(
-            frame["put_label"].fillna(-9999.0)
+            issues.append(f"thresholds: tau_call={thresholds.get('tau_call')}, expected {expected_tau_call}")
+        if not math.isclose(
+            float(thresholds.get("tau_put", np.nan)),
+            expected_tau_put,
+            rel_tol=0.0,
+            abs_tol=1e-9,
         ):
-            issues.append("put_label_fixed does not match legacy put_label")
-        if "idx_label_fixed" in frame.columns and "idx_next_ret" not in frame.columns:
-            issues.append("idx_label_fixed exists but idx_next_ret is missing")
+            issues.append(f"thresholds: tau_put={thresholds.get('tau_put')}, expected {expected_tau_put}")
+
+    if regime_thresholds and not combined.empty:
+        recomputed = _compute_regime_thresholds(combined.loc[combined["split"] == "train"].copy())
+        if regime_thresholds.get("bucket_method") != recomputed.get("bucket_method"):
+            issues.append("regime thresholds: bucket_method mismatch")
+        for signal_name in ("roughness", "cluster", "multiscale"):
+            actual_signal = regime_thresholds.get("signals", {}).get(signal_name, {})
+            expected_signal = recomputed.get("signals", {}).get(signal_name, {})
+            for key in ("q33", "q66"):
+                if not math.isclose(
+                    float(actual_signal.get(key, np.nan)),
+                    float(expected_signal.get(key, np.nan)),
+                    rel_tol=0.0,
+                    abs_tol=1e-9,
+                ):
+                    issues.append(
+                        f"regime thresholds: {signal_name}.{key}={actual_signal.get(key)}, "
+                        f"expected {expected_signal.get(key)}"
+                    )
+
+        signals = _regime_signal_series(combined)
+        expected_roughness_bucket = _bucketize_signal(
+            signals["roughness"],
+            q33=float(regime_thresholds["signals"]["roughness"]["q33"]),
+            q66=float(regime_thresholds["signals"]["roughness"]["q66"]),
+        )
+        expected_cluster_bucket = _bucketize_signal(
+            signals["cluster"],
+            q33=float(regime_thresholds["signals"]["cluster"]["q33"]),
+            q66=float(regime_thresholds["signals"]["cluster"]["q66"]),
+        )
+        expected_multiscale_bucket = _bucketize_signal(
+            signals["multiscale"],
+            q33=float(regime_thresholds["signals"]["multiscale"]["q33"]),
+            q66=float(regime_thresholds["signals"]["multiscale"]["q66"]),
+        )
+        valid_regime_rows = combined["minute_index"].to_numpy(dtype=np.int64) >= _FRACTAL_FIRST_VALID_INDEX
+        expected_roughness_bucket[~valid_regime_rows] = 0
+        expected_cluster_bucket[~valid_regime_rows] = 0
+        expected_multiscale_bucket[~valid_regime_rows] = 0
+        if not np.array_equal(
+            combined["regime_roughness_bucket"].to_numpy(dtype=np.int64),
+            expected_roughness_bucket,
+        ):
+            issues.append("regime buckets: roughness bucket assignment mismatch")
+        if not np.array_equal(
+            combined["regime_cluster_bucket"].to_numpy(dtype=np.int64),
+            expected_cluster_bucket,
+        ):
+            issues.append("regime buckets: cluster bucket assignment mismatch")
+        if not np.array_equal(
+            combined["regime_multiscale_bucket"].to_numpy(dtype=np.int64),
+            expected_multiscale_bucket,
+        ):
+            issues.append("regime buckets: multiscale bucket assignment mismatch")
+        for relation_column in RELATION_COLS_FOR_INSTABILITY:
+            share_column = f"{relation_column}_high_change_share_20"
+            if share_column not in combined.columns:
+                continue
+            post_warmup = pd.to_numeric(
+                combined.loc[
+                    combined["minute_index"] >= _RELATIONAL_HIGH_CHANGE_SHARE_FIRST_VALID_INDEX,
+                    share_column,
+                ],
+                errors="coerce",
+            ).round(_CSV_FLOAT_DECIMALS)
+            if post_warmup.nunique(dropna=False) == 1 and post_warmup.shape[0] > 0:
+                constant_value = float(post_warmup.iloc[0])
+                if math.isclose(constant_value, 0.25, abs_tol=1e-12):
+                    issues.append(
+                        f"{share_column}: post-warmup values are stuck at 0.25, indicating same-window thresholding"
+                    )
+
+    split_export_root = output_root / SPLIT_EXPORTS_DIRNAME
+    if not split_export_root.exists():
+        issues.append(f"Missing split export root: {split_export_root}")
+    elif not combined.empty:
+        for split_name in ("train", "validation", "test"):
+            split_dir = split_export_root / split_name
+            feature_export_path = split_dir / FEATURES_FILENAME
+            if not feature_export_path.exists():
+                issues.append(f"Missing split export: {feature_export_path}")
+                continue
+
+            split_frame = pd.read_csv(feature_export_path, dtype={"DateTime": "string"})
+            expected_frame = combined.loc[combined["split"] == split_name].reset_index(drop=True)
+            if not _compare_frames_exact(split_frame, expected_frame):
+                issues.append(f"split export parity failed for {split_name}")
+
+            for metadata_filename in (
+                FEATURE_MANIFEST_FILENAME,
+                LABEL_THRESHOLDS_FILENAME,
+                REGIME_THRESHOLDS_FILENAME,
+            ):
+                split_metadata_path = split_dir / metadata_filename
+                root_metadata_path = output_root / metadata_filename
+                if not split_metadata_path.exists():
+                    issues.append(f"Missing split metadata copy: {split_metadata_path}")
+                    continue
+                if split_metadata_path.read_text(encoding="utf-8") != root_metadata_path.read_text(encoding="utf-8"):
+                    issues.append(f"Split metadata mismatch for {split_name}: {metadata_filename}")
+
+    if manifest:
+        all_group_columns: set[str] = set()
+        for group_name, columns in manifest.get("feature_groups", {}).items():
+            if group_name == "audit_columns":
+                continue
+            for column in columns:
+                if column in all_group_columns:
+                    issues.append(f"manifest: {column} appears in multiple groups")
+                all_group_columns.add(column)
+        for default_column in manifest.get("default_model_feature_columns", []):
+            if default_column not in all_group_columns:
+                issues.append(f"manifest: default column {default_column} not in any feature group")
 
     report = {
         "summary": {
-            "dataset_root": str(output_root),
             "days": len(day_dirs),
             "total_rows": total_rows,
-            "split_counts": split_counts,
             "issues_count": len(issues),
         },
         "issues": issues,
     }
-    _write_json(verification_path, report)
+    write_verification_report(output_root, report)
     return report
-
-
-def build_feature_dataset_v2(
-    *,
-    source_root: Path = CANONICAL_V2_SOURCE_DATASET_ROOT,
-    output_root: Path = CANONICAL_V2_REPAIRED_DATASET_ROOT,
-) -> dict[str, Any]:
-    source_bundle = load_legacy_feature_dataset(source_root)
-    source_manifest = source_bundle.manifest
-    source_thresholds = source_bundle.thresholds
-    v1_manifest = _load_v1_manifest()
-
-    df = source_bundle.frame.copy()
-    df = df.sort_values(["trade_date", "minute_index"], kind="stable").reset_index(drop=True)
-
-    df, roughness_metadata = _add_repaired_roughness_features(df)
-    repaired_roughness_raw_columns = _sorted_unique(
-        roughness_metadata["base_columns"] + roughness_metadata["cross_columns"]
-    )
-    df, repaired_roughness_z_columns = _add_zscores(df, repaired_roughness_raw_columns)
-
-    df, fixed_label_metadata = _add_fixed_and_index_labels(
-        df,
-        fixed_thresholds=source_thresholds,
-    )
-    df, dynamic_label_metadata = _add_dynamic_labels(df)
-    df, regime_thresholds = _add_regime_features(df)
-
-    regime_columns = _sorted_unique(
-        [
-            f"{instrument}_regime_roughness_bucket"
-            for instrument in INSTRUMENTS
-        ]
-        + [f"{instrument}_regime_cluster_bucket" for instrument in INSTRUMENTS]
-        + [f"{instrument}_regime_multiscale_bucket" for instrument in INSTRUMENTS]
-        + [f"{instrument}_regime_score" for instrument in INSTRUMENTS]
-        + ["option_regime_score_imbalance", "option_avg_regime_score_minus_idx"]
-    )
-
-    feature_sets = _build_feature_sets(
-        df,
-        source_manifest=source_manifest,
-        v1_manifest=v1_manifest,
-        repaired_roughness_z_columns=repaired_roughness_z_columns,
-        repaired_roughness_raw_columns=repaired_roughness_raw_columns,
-        regime_columns=regime_columns,
-    )
-
-    train_frame = df.loc[df["split"] == "train"].reset_index(drop=True)
-    pruning = {
-        feature_set_name: _deterministic_prune_correlated_columns(
-            train_frame,
-            columns,
-        )
-        for feature_set_name, columns in feature_sets.items()
-    }
-    clip_thresholds = _build_train_clip_thresholds(
-        train_frame,
-        _sorted_unique(
-            [
-                column
-                for payload in pruning.values()
-                for column in payload["pruned_columns"]
-            ]
-        ),
-    )
-
-    manifest = build_repaired_feature_manifest(
-        df,
-        source_manifest=source_manifest,
-        v1_manifest=v1_manifest,
-        repaired_roughness_raw_columns=repaired_roughness_raw_columns,
-        repaired_roughness_z_columns=repaired_roughness_z_columns,
-        regime_columns=regime_columns,
-        feature_sets=feature_sets,
-        pruning=pruning,
-        clip_thresholds=clip_thresholds,
-        label_metadata=dynamic_label_metadata,
-        fixed_label_metadata=fixed_label_metadata,
-        regime_thresholds=regime_thresholds,
-        source_root=source_root,
-    )
-
-    output_root.mkdir(parents=True, exist_ok=True)
-    _write_per_day_features(df, output_root)
-    _write_split_exports(df, output_root)
-    _write_build_summary(output_root, df)
-    _write_json(output_root / FEATURE_MANIFEST_FILENAME, manifest)
-    _write_json(output_root / LABEL_THRESHOLDS_FILENAME, source_thresholds)
-    _write_json(output_root / REPAIRED_REGIME_THRESHOLDS_FILENAME, regime_thresholds)
-    _write_json(
-        output_root / REPAIRED_BUILD_REPORT_FILENAME,
-        {
-            "source_root": str(source_root),
-            "output_root": str(output_root),
-            "feature_sets": {
-                name: {
-                    "requested": len(feature_sets[name]),
-                    "pruned": len(pruning[name]["pruned_columns"]),
-                    "dropped": len(pruning[name]["dropped_columns"]),
-                }
-                for name in feature_sets
-            },
-            "clip_threshold_columns": len(clip_thresholds),
-        },
-    )
-    _write_json(
-        output_root / FREEZE_REPORT_FILENAME,
-        {
-            "source_root": str(source_root),
-            "source_manifest_sha256": _sha256_file(source_root / FEATURE_MANIFEST_FILENAME),
-            "source_thresholds_sha256": _sha256_file(source_root / LABEL_THRESHOLDS_FILENAME),
-            "source_verification_sha256": _sha256_file(source_root / VERIFICATION_REPORT_FILENAME),
-            "output_manifest_sha256": _sha256_file(output_root / FEATURE_MANIFEST_FILENAME),
-            "rows": int(df.shape[0]),
-            "split_counts": {
-                split: int((df["split"] == split).sum())
-                for split in SPLIT_ORDER
-            },
-            "default_model_feature_columns": len(manifest["default_model_feature_columns"]),
-        },
-    )
-    verification_report = verify_feature_dataset_v2(output_root)
-    if verification_report["issues"]:
-        raise RuntimeError(
-            f"Repaired V2 dataset verification failed: {verification_report['summary']}"
-        )
-
-    return {
-        "summary": {
-            "days": int(df["trade_date"].nunique()),
-            "total_rows": int(df.shape[0]),
-            "split_counts": {
-                split: int((df["split"] == split).sum())
-                for split in SPLIT_ORDER
-            },
-            "default_model_feature_columns": len(manifest["default_model_feature_columns"]),
-            "clip_threshold_columns": len(clip_thresholds),
-        },
-        "manifest": manifest,
-        "thresholds": source_thresholds,
-        "regime_thresholds": regime_thresholds,
-        "verification_report": verification_report,
-    }

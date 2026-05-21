@@ -9,7 +9,7 @@ from lorentzian_v2 import verify_training_run_v2
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Verify a repaired V2 Lorentzian training run."
+        description="Verify a Lorentzian V2 training run."
     )
     parser.add_argument(
         "run_root",
