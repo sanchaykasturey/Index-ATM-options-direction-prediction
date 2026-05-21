@@ -29,6 +29,8 @@ from feature_dataset_v2 import (
     _rolling_mean_autocorr_full_window,
     build_feature_dataset_v2,
     build_feature_manifest_v2,
+    apply_train_only_clipping_v2,
+    compute_labels_v2,
     compute_market_texture_features_v2,
     compute_regime_features,
     compute_zscore_features_v2,
@@ -235,6 +237,26 @@ class FeatureDatasetV2Tests(unittest.TestCase):
         ):
             self.assertTrue((warmup[column] == 0).all(), f"{column} should be neutral in warmup rows")
 
+    def test_dynamic_labels_ignore_validation_and_test_thresholds(self) -> None:
+        trade_dates = [date(2024, 3, 26), date(2025, 8, 14), date(2025, 12, 3)]
+        df1 = _make_v2_feature_frame(rows_per_day=120, trade_dates=trade_dates)
+        df2 = df1.copy()
+        df2.loc[df2["split"] != "train", "call_Close"] *= 10.0
+        _, thresholds1 = compute_labels_v2(df1.copy(), label_mode="combined_dynamic")
+        _, thresholds2 = compute_labels_v2(df2.copy(), label_mode="combined_dynamic")
+        self.assertEqual(thresholds1["group_thresholds"], thresholds2["group_thresholds"])
+
+    def test_train_only_clipping_records_metadata(self) -> None:
+        df = pd.DataFrame(
+            {
+                "split": ["train", "train", "validation", "test"],
+                "z_demo": [0.0, 100.0, 200.0, -200.0],
+            }
+        )
+        clipped, metadata = apply_train_only_clipping_v2(df.copy())
+        self.assertIn("z_demo", metadata["columns"])
+        self.assertLessEqual(float(clipped.loc[2, "z_demo"]), metadata["columns"]["z_demo"]["upper"])
+
     def test_v2_regime_thresholds_are_train_only(self) -> None:
         trade_dates = [date(2024, 3, 26), date(2025, 8, 14), date(2025, 12, 3)]
         df1 = _make_v2_feature_frame(rows_per_day=120, trade_dates=trade_dates)
@@ -247,16 +269,18 @@ class FeatureDatasetV2Tests(unittest.TestCase):
 
         self.assertEqual(thresholds1["bucket_method"], thresholds2["bucket_method"])
         for signal_name in ("roughness", "cluster", "multiscale"):
-            self.assertAlmostEqual(
-                thresholds1["signals"][signal_name]["q33"],
-                thresholds2["signals"][signal_name]["q33"],
-                places=10,
-            )
-            self.assertAlmostEqual(
-                thresholds1["signals"][signal_name]["q66"],
-                thresholds2["signals"][signal_name]["q66"],
-                places=10,
-            )
+            for instrument in ("idx", "call", "put"):
+                key = f"{instrument}_{signal_name}"
+                self.assertAlmostEqual(
+                    thresholds1["signals"][key]["q33"],
+                    thresholds2["signals"][key]["q33"],
+                    places=10,
+                )
+                self.assertAlmostEqual(
+                    thresholds1["signals"][key]["q66"],
+                    thresholds2["signals"][key]["q66"],
+                    places=10,
+                )
 
     def test_v2_regime_thresholds_ignore_train_warmup_rows(self) -> None:
         trade_dates = [date(2024, 3, 26), date(2025, 8, 14), date(2025, 12, 3)]
@@ -296,16 +320,18 @@ class FeatureDatasetV2Tests(unittest.TestCase):
         _, corrupted_thresholds = compute_regime_features(df_with_corruption.copy())
         _, baseline_thresholds = compute_regime_features(df.copy())
         for signal_name in ("roughness", "cluster", "multiscale"):
-            self.assertAlmostEqual(
-                corrupted_thresholds["signals"][signal_name]["q33"],
-                baseline_thresholds["signals"][signal_name]["q33"],
-                places=10,
-            )
-            self.assertAlmostEqual(
-                corrupted_thresholds["signals"][signal_name]["q66"],
-                baseline_thresholds["signals"][signal_name]["q66"],
-                places=10,
-            )
+            for instrument in ("idx", "call", "put"):
+                key = f"{instrument}_{signal_name}"
+                self.assertAlmostEqual(
+                    corrupted_thresholds["signals"][key]["q33"],
+                    baseline_thresholds["signals"][key]["q33"],
+                    places=10,
+                )
+                self.assertAlmostEqual(
+                    corrupted_thresholds["signals"][key]["q66"],
+                    baseline_thresholds["signals"][key]["q66"],
+                    places=10,
+                )
 
     def test_v2_manifest_keeps_regime_features_out_of_default_columns(self) -> None:
         df = _make_v2_feature_frame(days=1, rows_per_day=120)
@@ -314,7 +340,10 @@ class FeatureDatasetV2Tests(unittest.TestCase):
         self.assertIn("regime_features", manifest["feature_groups"])
         for column in manifest["feature_groups"]["regime_features"]:
             self.assertNotIn(column, default_columns)
-        self.assertIn("z_idx_hurst_q2_1m_30", default_columns)
+        self.assertNotIn("z_idx_hurst_q2_1m_30", default_columns)
+        self.assertNotIn("z_idx_log_rv3_roughness_20", default_columns)
+        self.assertIn("correlation_pruning", manifest)
+        self.assertIn("z_idx_rv_scale_slope_3_8_24", set(manifest["unpruned_default_model_feature_columns"]))
         self.assertIn("weekday_3", default_columns)
 
 

@@ -654,13 +654,20 @@ def _distance_chunk(
     reference_chunk: np.ndarray,
     *,
     mode: str,
+    feature_weights: np.ndarray | None = None,
 ) -> np.ndarray:
     delta = np.abs(
         query_chunk[:, np.newaxis, :] - reference_chunk[np.newaxis, :, :]
     ).astype(np.float32, copy=False)
+    weights = None if feature_weights is None else feature_weights.astype(np.float32, copy=False)
     if mode == "lorentzian":
-        return np.log1p(delta).sum(axis=2, dtype=np.float64)
+        values = np.log1p(delta)
+        if weights is not None:
+            values = values * weights[np.newaxis, np.newaxis, :]
+        return values.sum(axis=2, dtype=np.float64)
     if mode == "manhattan":
+        if weights is not None:
+            delta = delta * weights[np.newaxis, np.newaxis, :]
         return delta.sum(axis=2, dtype=np.float64)
     raise ValueError(f"Unsupported distance mode: {mode}")
 
@@ -672,12 +679,18 @@ def _distance_chunk_cuda(
     *,
     mode: str,
     accumulation_dtype: Any | None = None,
+    feature_weights: Any | None = None,
 ) -> Any:
     delta = cp.abs(query_chunk[:, cp.newaxis, :] - reference_chunk[cp.newaxis, :, :])
     dtype = cp.float64 if accumulation_dtype is None else accumulation_dtype
     if mode == "lorentzian":
-        return cp.log1p(delta).sum(axis=2, dtype=dtype)
+        values = cp.log1p(delta)
+        if feature_weights is not None:
+            values = values * feature_weights[cp.newaxis, cp.newaxis, :]
+        return values.sum(axis=2, dtype=dtype)
     if mode == "manhattan":
+        if feature_weights is not None:
+            delta = delta * feature_weights[cp.newaxis, cp.newaxis, :]
         return delta.sum(axis=2, dtype=dtype)
     raise ValueError(f"Unsupported distance mode: {mode}")
 
@@ -771,6 +784,7 @@ def _batched_topk_neighbors_cuda(
     query_regime_matrix: np.ndarray | None = None,
     reference_regime_matrix: np.ndarray | None = None,
     regime_lambda: float = 0.0,
+    feature_weights: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     if reference_matrix.shape[0] == 0:
         empty_indices = np.full((query_matrix.shape[0], 0), -1, dtype=np.int64)
@@ -779,6 +793,7 @@ def _batched_topk_neighbors_cuda(
 
     cp = _load_cupy()
     reference_gpu = cp.asarray(reference_matrix, dtype=cp.float32)
+    feature_weights_gpu = cp.asarray(feature_weights, dtype=cp.float32) if feature_weights is not None else None
     reference_indices_gpu = cp.asarray(reference_indices, dtype=cp.int64)
     reference_regime_gpu = (
         cp.asarray(reference_regime_matrix, dtype=cp.float32)
@@ -810,7 +825,13 @@ def _batched_topk_neighbors_cuda(
             reference_end = min(reference_start + reference_chunk_size, reference_matrix.shape[0])
             reference_chunk = reference_gpu[reference_start:reference_end]
             chunk_reference_indices = reference_indices_gpu[reference_start:reference_end]
-            chunk_distances = _distance_chunk_cuda(cp, query_chunk, reference_chunk, mode=mode)
+            chunk_distances = _distance_chunk_cuda(
+                cp,
+                query_chunk,
+                reference_chunk,
+                mode=mode,
+                feature_weights=feature_weights_gpu,
+            )
             if query_regime_chunk is not None and reference_regime_gpu is not None:
                 reference_regime_chunk = reference_regime_gpu[reference_start:reference_end]
                 regime_penalty = _regime_penalty_chunk_cuda(
@@ -1142,6 +1163,7 @@ def _batched_topk_neighbors(
     query_regime_matrix: np.ndarray | None = None,
     reference_regime_matrix: np.ndarray | None = None,
     regime_lambda: float = 0.0,
+    feature_weights: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     if reference_matrix.shape[0] == 0:
         empty_indices = np.full((query_matrix.shape[0], 0), -1, dtype=np.int64)
@@ -1162,6 +1184,7 @@ def _batched_topk_neighbors(
             query_regime_matrix=query_regime_matrix,
             reference_regime_matrix=reference_regime_matrix,
             regime_lambda=regime_lambda,
+            feature_weights=feature_weights,
         )
     if query_reference_limits is not None:
         raise ValueError("query_reference_limits is only supported by the CUDA distance backend")
@@ -1190,7 +1213,12 @@ def _batched_topk_neighbors(
         for reference_start in range(0, reference_matrix.shape[0], reference_chunk_size):
             reference_end = min(reference_start + reference_chunk_size, reference_matrix.shape[0])
             reference_chunk = reference_matrix[reference_start:reference_end]
-            chunk_distances = _distance_chunk(query_chunk, reference_chunk, mode=mode)
+            chunk_distances = _distance_chunk(
+                query_chunk,
+                reference_chunk,
+                mode=mode,
+                feature_weights=feature_weights,
+            )
             if query_regime_chunk is not None and reference_regime_matrix is not None:
                 reference_regime_chunk = reference_regime_matrix[reference_start:reference_end]
                 regime_penalty = _regime_penalty_chunk(
@@ -1232,6 +1260,8 @@ def _vote_from_neighbor_labels(
     *,
     k: int,
     vote_threshold: int,
+    neighbor_distances: np.ndarray | None = None,
+    vote_weighting: str = "uniform",
 ) -> tuple[np.ndarray, np.ndarray]:
     if neighbor_labels.shape[1] == 0:
         return (
@@ -1239,7 +1269,19 @@ def _vote_from_neighbor_labels(
             np.full(neighbor_labels.shape[0], np.nan, dtype=np.float64),
         )
     k_eff = min(k, neighbor_labels.shape[1])
-    score = neighbor_labels[:, :k_eff].sum(axis=1, dtype=np.float64)
+    labels = neighbor_labels[:, :k_eff].astype(np.float64)
+    if vote_weighting == "inverse_distance":
+        if neighbor_distances is None:
+            raise ValueError("neighbor_distances are required for inverse_distance voting")
+        distances = neighbor_distances[:, :k_eff].astype(np.float64)
+        weights = np.divide(1.0, distances + 1e-12, out=np.zeros_like(distances), where=np.isfinite(distances))
+        weight_sums = weights.sum(axis=1, dtype=np.float64)
+        raw_score = (labels * weights).sum(axis=1, dtype=np.float64)
+        score = np.divide(raw_score, weight_sums, out=np.zeros_like(raw_score), where=weight_sums > 0.0)
+    elif vote_weighting == "uniform":
+        score = labels.sum(axis=1, dtype=np.float64)
+    else:
+        raise ValueError(f"Unsupported vote_weighting: {vote_weighting}")
     prediction = np.where(score > vote_threshold, 1, np.where(score < -vote_threshold, -1, 0))
     return prediction.astype(np.float64), score
 
@@ -1258,6 +1300,7 @@ def _static_topk_neighbors(
     reference_regime_matrix: np.ndarray | None = None,
     query_regime_matrix: np.ndarray | None = None,
     regime_lambda: float = 0.0,
+    feature_weights: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     if candidate_spacing <= 0:
         raise ValueError("candidate_spacing must be positive")
@@ -1276,6 +1319,7 @@ def _static_topk_neighbors(
         query_regime_matrix=query_regime_matrix,
         reference_regime_matrix=reference_regime_matrix,
         regime_lambda=regime_lambda,
+        feature_weights=feature_weights,
     )
 
 
@@ -1295,8 +1339,10 @@ def _static_distance_predictions(
     reference_regime_matrix: np.ndarray | None = None,
     query_regime_matrix: np.ndarray | None = None,
     regime_lambda: float = 0.0,
+    feature_weights: np.ndarray | None = None,
+    vote_weighting: str = "uniform",
 ) -> tuple[np.ndarray, np.ndarray]:
-    top_indices, _ = _static_topk_neighbors(
+    top_indices, top_distances = _static_topk_neighbors(
         X_reference,
         X_query,
         k=k,
@@ -1309,6 +1355,7 @@ def _static_distance_predictions(
         reference_regime_matrix=reference_regime_matrix,
         query_regime_matrix=query_regime_matrix,
         regime_lambda=regime_lambda,
+        feature_weights=feature_weights,
     )
     if top_indices.shape[1] == 0:
         return (
@@ -1316,7 +1363,13 @@ def _static_distance_predictions(
             np.full(X_query.shape[0], np.nan, dtype=np.float64),
         )
     neighbor_labels = y_reference[top_indices]
-    return _vote_from_neighbor_labels(neighbor_labels, k=k, vote_threshold=vote_threshold)
+    return _vote_from_neighbor_labels(
+        neighbor_labels,
+        k=k,
+        vote_threshold=vote_threshold,
+        neighbor_distances=top_distances,
+        vote_weighting=vote_weighting,
+    )
 
 
 def _walkforward_distance_predictions_serial(
@@ -1333,6 +1386,8 @@ def _walkforward_distance_predictions_serial(
     distance_device: str = "cpu",
     regime_matrix: np.ndarray | None = None,
     regime_lambda: float = 0.0,
+    feature_weights: np.ndarray | None = None,
+    vote_weighting: str = "uniform",
 ) -> tuple[np.ndarray, np.ndarray]:
     predictions = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
     scores = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
@@ -1357,7 +1412,7 @@ def _walkforward_distance_predictions_serial(
             if regime_matrix is not None and regime_lambda > 0.0
             else None
         )
-        top_indices, _ = _batched_topk_neighbors(
+        top_indices, top_distances = _batched_topk_neighbors(
             query,
             reference,
             candidate_positions,
@@ -1370,12 +1425,15 @@ def _walkforward_distance_predictions_serial(
             query_regime_matrix=query_regime,
             reference_regime_matrix=reference_regime,
             regime_lambda=regime_lambda,
+            feature_weights=feature_weights,
         )
         neighbor_labels = y[top_indices]
         prediction, score = _vote_from_neighbor_labels(
             neighbor_labels,
             k=k,
             vote_threshold=vote_threshold,
+            neighbor_distances=top_distances,
+            vote_weighting=vote_weighting,
         )
         predictions[offset] = prediction[0]
         scores[offset] = score[0]
@@ -1389,6 +1447,7 @@ def _vote_walkforward_neighbors(
     *,
     k: int,
     vote_threshold: int,
+    vote_weighting: str = "uniform",
 ) -> tuple[np.ndarray, np.ndarray]:
     predictions = np.full(top_indices.shape[0], np.nan, dtype=np.float64)
     scores = np.full(top_indices.shape[0], np.nan, dtype=np.float64)
@@ -1401,6 +1460,8 @@ def _vote_walkforward_neighbors(
             neighbor_labels,
             k=k,
             vote_threshold=vote_threshold,
+            neighbor_distances=top_distances[row, valid][np.newaxis, :],
+            vote_weighting=vote_weighting,
         )
         predictions[row] = prediction[0]
         scores[row] = score[0]
@@ -1419,6 +1480,7 @@ def _walkforward_topk_neighbors_cuda(
     quiet: bool = False,
     regime_matrix: np.ndarray | None = None,
     regime_lambda: float = 0.0,
+    feature_weights: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     top_indices_all = np.full((eval_positions.shape[0], k), -1, dtype=np.int64)
     top_distances_all = np.full((eval_positions.shape[0], k), np.inf, dtype=np.float64)
@@ -1458,6 +1520,7 @@ def _walkforward_topk_neighbors_cuda(
             query_regime_matrix=query_regime,
             reference_regime_matrix=reference_regime,
             regime_lambda=regime_lambda,
+            feature_weights=feature_weights,
         )
         top_indices_all[start:end, :top_indices.shape[1]] = top_indices
         top_distances_all[start:end, :top_distances.shape[1]] = top_distances
@@ -1479,6 +1542,8 @@ def _walkforward_distance_predictions_cuda(
     quiet: bool = False,
     regime_matrix: np.ndarray | None = None,
     regime_lambda: float = 0.0,
+    feature_weights: np.ndarray | None = None,
+    vote_weighting: str = "uniform",
 ) -> tuple[np.ndarray, np.ndarray]:
     top_indices, top_distances = _walkforward_topk_neighbors_cuda(
         X,
@@ -1491,6 +1556,7 @@ def _walkforward_distance_predictions_cuda(
         quiet=quiet,
         regime_matrix=regime_matrix,
         regime_lambda=regime_lambda,
+        feature_weights=feature_weights,
     )
     return _vote_walkforward_neighbors(
         y,
@@ -1498,6 +1564,7 @@ def _walkforward_distance_predictions_cuda(
         top_distances,
         k=k,
         vote_threshold=vote_threshold,
+        vote_weighting=vote_weighting,
     )
 
 
@@ -1517,6 +1584,8 @@ def _walkforward_distance_predictions(
     distance_device: str = "cpu",
     regime_matrix: np.ndarray | None = None,
     regime_lambda: float = 0.0,
+    feature_weights: np.ndarray | None = None,
+    vote_weighting: str = "uniform",
 ) -> tuple[np.ndarray, np.ndarray]:
     backend = _resolve_distance_backend(distance_device)
     if backend.resolved_device == "cuda":
@@ -1533,6 +1602,8 @@ def _walkforward_distance_predictions(
             quiet=quiet,
             regime_matrix=regime_matrix,
             regime_lambda=regime_lambda,
+            feature_weights=feature_weights,
+            vote_weighting=vote_weighting,
         )
 
     max_workers = _resolve_max_workers(max_workers)
@@ -1550,6 +1621,8 @@ def _walkforward_distance_predictions(
             distance_device=backend.resolved_device,
             regime_matrix=regime_matrix,
             regime_lambda=regime_lambda,
+            feature_weights=feature_weights,
+            vote_weighting=vote_weighting,
         )
 
     chunks = [
@@ -1572,6 +1645,8 @@ def _walkforward_distance_predictions(
             distance_device=backend.resolved_device,
             regime_matrix=regime_matrix,
             regime_lambda=regime_lambda,
+            feature_weights=feature_weights,
+            vote_weighting=vote_weighting,
         )
 
     with ThreadPoolExecutor(max_workers=min(max_workers, len(chunks))) as executor:

@@ -6,6 +6,7 @@ from pathlib import Path
 from feature_dataset import CANONICAL_INDICATOR_DATASET_ROOT
 from feature_dataset_v2 import (
     CANONICAL_FEATURE_V2_DATASET_ROOT,
+    LABEL_MODES,
     build_feature_dataset_v2,
 )
 
@@ -30,6 +31,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=488,
         help="Expected number of trading-day folders after the build completes.",
     )
+    parser.add_argument(
+        "--label-mode",
+        choices=LABEL_MODES,
+        default="fixed",
+        help="V2 label mode. Use fixed for V2a, dynamic modes for V2b experiments.",
+    )
     return parser
 
 
@@ -43,6 +50,7 @@ def main(argv: list[str] | None = None) -> int:
         input_root=input_root,
         output_root=output_root,
         expected_day_count=args.expected_day_count,
+        label_mode=args.label_mode,
     )
     summary = result["summary"]
     print(

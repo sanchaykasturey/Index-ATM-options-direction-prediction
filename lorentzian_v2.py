@@ -89,14 +89,20 @@ DEFAULT_V1_BENCHMARK_RUN_ROOT = Path("output_results") / "v1-full-l4"
 V2_VS_V1_COMPARISON_FILENAME = "v2_vs_v1_comparison.csv"
 REGIME_FILTER_DIAGNOSTICS_FILENAME = "regime_filter_diagnostics.csv"
 FEATURE_ABLATION_SUMMARY_FILENAME = "feature_ablation_summary.csv"
+STATISTICAL_CHECKS_FILENAME = "statistical_checks.csv"
 V2_TEST_ANALYSIS_FILENAME = "V2_TEST_RESULTS_ANALYSIS.md"
 
 REGIME_BUCKET_COLUMNS = [
+    f"{instrument}_{signal_name}_bucket"
+    for instrument in ("idx", "call", "put")
+    for signal_name in ("roughness", "cluster", "multiscale")
+]
+COMBINED_REGIME_COLUMNS = [
     "regime_roughness_bucket",
     "regime_cluster_bucket",
     "regime_multiscale_bucket",
 ]
-REGIME_COLUMNS = [*REGIME_BUCKET_COLUMNS, "regime_code"]
+REGIME_COLUMNS = [*REGIME_BUCKET_COLUMNS, *COMBINED_REGIME_COLUMNS, "regime_code"]
 FORMAL_FRACTAL_MARKERS = ("hurst_", "delta_h_", "dfa_alpha", "mfdfa_width")
 RELATIONAL_CLUSTERING_MARKERS = (
     "abs_delta_acf_mean_1_5",
@@ -220,8 +226,10 @@ def freeze_v2_dataset(
 def build_feature_sets_v2(manifest: dict[str, Any]) -> dict[str, list[str]]:
     default_columns = list(manifest["default_model_feature_columns"])
     default_set = set(default_columns)
+    unpruned_columns = list(manifest.get("unpruned_default_model_feature_columns", default_columns))
     v1_default_columns = set(_load_v1_default_feature_columns())
     market_texture_features = list(manifest["feature_groups"]["market_texture_features"])
+    all_zscore_features = set(manifest["feature_groups"].get("zscore_features", []))
 
     formal_raw = {
         column
@@ -234,23 +242,29 @@ def build_feature_sets_v2(manifest: dict[str, Any]) -> dict[str, list[str]]:
         if any(marker in column for marker in RELATIONAL_CLUSTERING_MARKERS)
     }
     formal_z = {f"z_{column}" for column in formal_raw}
+    roughness_z = {f"z_{column}" for column in market_texture_features if "roughness" in column}
     relational_clustering_z = {f"z_{column}" for column in relational_clustering_raw}
 
     feature_sets = {
         "full_v2_default": list(default_columns),
-        "v2_no_formal_fractal": [
-            column for column in default_columns if column not in formal_z
-        ],
-        "v2_no_relational_clustering": [
-            column for column in default_columns if column not in relational_clustering_z
-        ],
+        "v2_plus_formal_fractal": list(dict.fromkeys([*default_columns, *sorted(formal_z & all_zscore_features)])),
+        "v2_plus_repaired_roughness": list(dict.fromkeys([*default_columns, *sorted(roughness_z & all_zscore_features)])),
+        "v2_no_relational_clustering": [column for column in default_columns if column not in relational_clustering_z],
         "v2_v1_compatible_features": _ordered_subset(
-            default_columns,
-            default_set & v1_default_columns,
+            unpruned_columns,
+            set(unpruned_columns) & v1_default_columns,
         ),
     }
+    manifest_columns = {
+        column
+        for columns in manifest.get("feature_groups", {}).values()
+        if isinstance(columns, list)
+        for column in columns
+    }
     for name, columns in feature_sets.items():
-        validate_feature_columns(columns, manifest)
+        missing = sorted(set(columns) - manifest_columns)
+        if missing:
+            raise ValueError(f"Feature set {name} contains columns outside manifest groups: {missing[:5]}")
         if not columns:
             raise ValueError(f"Feature set {name} resolved to zero columns")
         forbidden = sorted(set(columns) & FORBIDDEN_DEFAULT_FEATURES)
@@ -302,6 +316,49 @@ def _regime_matrix(frame: pd.DataFrame) -> np.ndarray:
     return frame[REGIME_BUCKET_COLUMNS].to_numpy(dtype=np.float32, copy=True)
 
 
+def _feature_group_for_distance(column: str) -> str:
+    raw = column[2:] if column.startswith("z_") else column
+    if raw.startswith("weekday_") or raw in {"is_expiry_day", "is_near_expiry", "dte_numeric", "dte_inverse"}:
+        return "calendar_expiry"
+    if "rv_scale" in raw or "rv_8_to_24" in raw or "rv_3_to_24" in raw or "log_rv_24" in raw:
+        return "multiscale_volatility"
+    if "acf_mean" in raw or "high_change" in raw or "top3_abs_delta" in raw:
+        return "clustering_relational"
+    if "minus" in raw or "corr" in raw or "same_sign" in raw or "opposite_sign" in raw:
+        return "cross_relational"
+    return "v1_core_state"
+
+
+def _feature_weights_for_profile(feature_columns: list[str], profile: str) -> np.ndarray | None:
+    if profile == "unweighted":
+        return None
+    if profile != "group_weighted":
+        raise ValueError(f"Unsupported distance profile: {profile}")
+    groups: dict[str, list[int]] = {}
+    for index, column in enumerate(feature_columns):
+        groups.setdefault(_feature_group_for_distance(column), []).append(index)
+    weights = np.zeros(len(feature_columns), dtype=np.float32)
+    for indices in groups.values():
+        weights[indices] = 1.0 / float(len(indices))
+    return weights
+
+
+def _retrieval_candidates(include_group_weighted: bool = True) -> list[dict[str, str]]:
+    candidates = [
+        {"distance_mode": "lorentzian", "distance_profile": "unweighted", "vote_weighting": "uniform"},
+        {"distance_mode": "manhattan", "distance_profile": "unweighted", "vote_weighting": "uniform"},
+        {"distance_mode": "lorentzian", "distance_profile": "unweighted", "vote_weighting": "inverse_distance"},
+    ]
+    if include_group_weighted:
+        candidates.extend(
+            [
+                {"distance_mode": "lorentzian", "distance_profile": "group_weighted", "vote_weighting": "uniform"},
+                {"distance_mode": "manhattan", "distance_profile": "group_weighted", "vote_weighting": "uniform"},
+            ]
+        )
+    return candidates
+
+
 def _selected_config_without_regime_lambda(selected: dict[str, Any]) -> dict[str, Any]:
     return {
         **selected,
@@ -312,9 +369,13 @@ def _selected_config_without_regime_lambda(selected: dict[str, Any]) -> dict[str
 def _validation_grid_rows_from_neighbor_labels_v2(
     *,
     neighbor_labels: np.ndarray,
+    neighbor_distances: np.ndarray,
     y_validation: np.ndarray,
     target: str,
     feature_set_name: str,
+    distance_mode: str,
+    distance_profile: str,
+    vote_weighting: str,
     candidate_spacing: int,
     regime_lambda: float,
     k_grid: list[int],
@@ -329,6 +390,8 @@ def _validation_grid_rows_from_neighbor_labels_v2(
                 neighbor_labels,
                 k=k,
                 vote_threshold=vote_threshold,
+                neighbor_distances=neighbor_distances,
+                vote_weighting=vote_weighting,
             )
             covered = ~np.isnan(y_pred)
             if not covered.any():
@@ -349,7 +412,9 @@ def _validation_grid_rows_from_neighbor_labels_v2(
                 {
                     "target": target,
                     "feature_set": feature_set_name,
-                    "distance_mode": "lorentzian",
+                    "distance_mode": distance_mode,
+                    "distance_profile": distance_profile,
+                    "vote_weighting": vote_weighting,
                     "candidate_spacing": candidate_spacing,
                     "regime_lambda": float(regime_lambda),
                     "k": k,
@@ -377,10 +442,7 @@ def _build_validation_grids_for_targets_v2(
     distance_device: str = "cpu",
     quiet: bool = False,
 ) -> pd.DataFrame:
-    from lorentzian_v1 import (
-        _batched_topk_neighbors_for_spacings_and_regime_lambdas_cuda,
-        _static_topk_neighbors,
-    )
+    from lorentzian_v1 import _static_topk_neighbors
 
     target_frames = {
         target: _prepare_target_frame_v2(frame, feature_columns=feature_columns, target=target)
@@ -397,95 +459,10 @@ def _build_validation_grids_for_targets_v2(
         if frames_by_split["train"].empty or frames_by_split["validation"].empty:
             raise ValueError(f"Training and validation rows are required for target {target} model selection")
 
-    reference_target = targets[0]
-    can_reuse_neighbors = all(
-        _same_row_identity(split_frames[reference_target]["train"], split_frames[target]["train"])
-        and _same_row_identity(split_frames[reference_target]["validation"], split_frames[target]["validation"])
-        for target in targets[1:]
-    )
     validation_grid_rows: list[dict[str, Any]] = []
 
-    if can_reuse_neighbors:
-        reference_train = split_frames[reference_target]["train"]
-        reference_validation = split_frames[reference_target]["validation"]
-        X_train = reference_train.loc[:, feature_columns].to_numpy(dtype=np.float32)
-        X_validation = reference_validation.loc[:, feature_columns].to_numpy(dtype=np.float32)
-        train_regime = _regime_matrix(reference_train)
-        validation_regime = _regime_matrix(reference_validation)
-        if str(distance_device).lower() == "cuda":
-            _train_log(
-                "  CUDA fused validation grid over candidate_spacing x regime_lambda",
-                quiet,
-            )
-            top_indices_by_key = _batched_topk_neighbors_for_spacings_and_regime_lambdas_cuda(
-                X_validation,
-                X_train,
-                candidate_spacing_grid,
-                regime_lambda_grid,
-                max_k=max(k_grid),
-                mode="lorentzian",
-                query_batch_size=query_batch_size,
-                reference_chunk_size=reference_chunk_size,
-                query_regime_matrix=validation_regime,
-                reference_regime_matrix=train_regime,
-            )
-            for candidate_spacing in candidate_spacing_grid:
-                for regime_lambda in regime_lambda_grid:
-                    top_indices, _ = top_indices_by_key[(int(candidate_spacing), float(regime_lambda))]
-                    for target in targets:
-                        y_train = split_frames[target]["train"]["y_true"].astype(int).to_numpy()
-                        y_validation = split_frames[target]["validation"]["y_true"].astype(int).to_numpy()
-                        validation_grid_rows.extend(
-                            _validation_grid_rows_from_neighbor_labels_v2(
-                                neighbor_labels=y_train[top_indices],
-                                y_validation=y_validation,
-                                target=target,
-                                feature_set_name=feature_set_name,
-                                candidate_spacing=candidate_spacing,
-                                regime_lambda=float(regime_lambda),
-                                k_grid=k_grid,
-                                vote_threshold_grid=vote_threshold_grid,
-                            )
-                        )
-            return pd.DataFrame.from_records(validation_grid_rows)
-
-        for candidate_spacing in candidate_spacing_grid:
-            _train_log(
-                f"  candidate_spacing={candidate_spacing} (max_k={max(k_grid)})",
-                quiet,
-            )
-            for regime_lambda in regime_lambda_grid:
-                top_indices, _ = _static_topk_neighbors(
-                    X_train,
-                    X_validation,
-                    k=max(k_grid),
-                    candidate_spacing=candidate_spacing,
-                    mode="lorentzian",
-                    query_batch_size=query_batch_size,
-                    reference_chunk_size=reference_chunk_size,
-                    max_workers=max_workers,
-                    distance_device=distance_device,
-                    reference_regime_matrix=train_regime,
-                    query_regime_matrix=validation_regime,
-                    regime_lambda=float(regime_lambda),
-                )
-                for target in targets:
-                    y_train = split_frames[target]["train"]["y_true"].astype(int).to_numpy()
-                    y_validation = split_frames[target]["validation"]["y_true"].astype(int).to_numpy()
-                    validation_grid_rows.extend(
-                        _validation_grid_rows_from_neighbor_labels_v2(
-                            neighbor_labels=y_train[top_indices],
-                            y_validation=y_validation,
-                            target=target,
-                            feature_set_name=feature_set_name,
-                            candidate_spacing=candidate_spacing,
-                            regime_lambda=float(regime_lambda),
-                            k_grid=k_grid,
-                            vote_threshold_grid=vote_threshold_grid,
-                        )
-                    )
-        return pd.DataFrame.from_records(validation_grid_rows)
-
+    retrieval_candidates = _retrieval_candidates(include_group_weighted=True)
+    topk_cache: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray]] = {}
     for target in targets:
         target_work = split_frames[target]
         X_train = target_work["train"][feature_columns].to_numpy(dtype=np.float32)
@@ -494,64 +471,55 @@ def _build_validation_grids_for_targets_v2(
         y_validation = target_work["validation"]["y_true"].astype(int).to_numpy()
         train_regime = _regime_matrix(target_work["train"])
         validation_regime = _regime_matrix(target_work["validation"])
-        if str(distance_device).lower() == "cuda":
-            top_indices_by_key = _batched_topk_neighbors_for_spacings_and_regime_lambdas_cuda(
-                X_validation,
-                X_train,
-                candidate_spacing_grid,
-                regime_lambda_grid,
-                max_k=max(k_grid),
-                mode="lorentzian",
-                query_batch_size=query_batch_size,
-                reference_chunk_size=reference_chunk_size,
-                query_regime_matrix=validation_regime,
-                reference_regime_matrix=train_regime,
-            )
+        for candidate in retrieval_candidates:
+            distance_mode = candidate["distance_mode"]
+            distance_profile = candidate["distance_profile"]
+            vote_weighting = candidate["vote_weighting"]
+            feature_weights = _feature_weights_for_profile(feature_columns, distance_profile)
+            lambda_values = regime_lambda_grid if distance_mode == "lorentzian" else [0.0]
+            threshold_grid = [0] if vote_weighting == "inverse_distance" else vote_threshold_grid
             for candidate_spacing in candidate_spacing_grid:
-                for regime_lambda in regime_lambda_grid:
-                    top_indices, _ = top_indices_by_key[(int(candidate_spacing), float(regime_lambda))]
+                for regime_lambda in lambda_values:
+                    cache_key = (
+                        target,
+                        distance_mode,
+                        distance_profile,
+                        candidate_spacing,
+                        float(regime_lambda),
+                    )
+                    if cache_key not in topk_cache:
+                        topk_cache[cache_key] = _static_topk_neighbors(
+                            X_train,
+                            X_validation,
+                            k=max(k_grid),
+                            candidate_spacing=candidate_spacing,
+                            mode=distance_mode,
+                            query_batch_size=query_batch_size,
+                            reference_chunk_size=reference_chunk_size,
+                            max_workers=max_workers,
+                            distance_device=distance_device,
+                            reference_regime_matrix=train_regime,
+                            query_regime_matrix=validation_regime,
+                            regime_lambda=float(regime_lambda),
+                            feature_weights=feature_weights,
+                        )
+                    top_indices, top_distances = topk_cache[cache_key]
                     validation_grid_rows.extend(
                         _validation_grid_rows_from_neighbor_labels_v2(
                             neighbor_labels=y_train[top_indices],
+                            neighbor_distances=top_distances,
                             y_validation=y_validation,
                             target=target,
                             feature_set_name=feature_set_name,
+                            distance_mode=distance_mode,
+                            distance_profile=distance_profile,
+                            vote_weighting=vote_weighting,
                             candidate_spacing=candidate_spacing,
                             regime_lambda=float(regime_lambda),
                             k_grid=k_grid,
-                            vote_threshold_grid=vote_threshold_grid,
+                            vote_threshold_grid=threshold_grid,
                         )
                     )
-            continue
-
-        for candidate_spacing in candidate_spacing_grid:
-            for regime_lambda in regime_lambda_grid:
-                top_indices, _ = _static_topk_neighbors(
-                    X_train,
-                    X_validation,
-                    k=max(k_grid),
-                    candidate_spacing=candidate_spacing,
-                    mode="lorentzian",
-                    query_batch_size=query_batch_size,
-                    reference_chunk_size=reference_chunk_size,
-                    max_workers=max_workers,
-                    distance_device=distance_device,
-                    reference_regime_matrix=train_regime,
-                    query_regime_matrix=validation_regime,
-                    regime_lambda=float(regime_lambda),
-                )
-                validation_grid_rows.extend(
-                    _validation_grid_rows_from_neighbor_labels_v2(
-                        neighbor_labels=y_train[top_indices],
-                        y_validation=y_validation,
-                        target=target,
-                        feature_set_name=feature_set_name,
-                        candidate_spacing=candidate_spacing,
-                        regime_lambda=float(regime_lambda),
-                        k_grid=k_grid,
-                        vote_threshold_grid=vote_threshold_grid,
-                    )
-                )
     return pd.DataFrame.from_records(validation_grid_rows)
 
 
@@ -560,8 +528,8 @@ def _select_best_validation_config_v2(grid: pd.DataFrame, target: str) -> dict[s
     if target_rows.empty:
         raise ValueError(f"No validation grid rows found for target {target}")
     ordered = target_rows.sort_values(
-        by=["macro_f1", "balanced_accuracy", "regime_lambda", "k", "vote_threshold", "candidate_spacing"],
-        ascending=[False, False, True, True, True, True],
+        by=["macro_f1", "balanced_accuracy", "distance_profile", "distance_mode", "vote_weighting", "regime_lambda", "k", "vote_threshold", "candidate_spacing"],
+        ascending=[False, False, True, True, True, True, True, True, True],
         kind="stable",
     ).reset_index(drop=True)
     best = ordered.iloc[0]
@@ -569,7 +537,9 @@ def _select_best_validation_config_v2(grid: pd.DataFrame, target: str) -> dict[s
         "target": target,
         "model": "lorentzian_knn",
         "feature_set": str(best["feature_set"]),
-        "distance_mode": "lorentzian",
+        "distance_mode": str(best["distance_mode"]),
+        "distance_profile": str(best.get("distance_profile", "unweighted")),
+        "vote_weighting": str(best.get("vote_weighting", "uniform")),
         "candidate_spacing": int(best["candidate_spacing"]),
         "regime_lambda": float(best["regime_lambda"]),
         "k": int(best["k"]),
@@ -701,6 +671,10 @@ def _model_artifact_v2(
     return {
         "selected_config": selected_config,
         "feature_columns": feature_columns,
+        "feature_weights": _feature_weights_for_profile(
+            feature_columns,
+            str(selected_config.get("distance_profile", "unweighted")),
+        ),
         "regime_columns": regime_columns,
         "reference_matrix": reference_frame[feature_columns].to_numpy(dtype=np.float32, copy=True),
         "reference_regime_matrix": reference_frame[REGIME_BUCKET_COLUMNS].to_numpy(
@@ -888,6 +862,65 @@ def _comparison_frame_vs_v1(
     return pd.DataFrame.from_records(rows)
 
 
+def _day_level_statistical_checks(
+    *,
+    benchmark_run_root: Path,
+    current_predictions_frame: pd.DataFrame,
+    bootstrap_samples: int = 1000,
+) -> pd.DataFrame:
+    from lorentzian_v1 import _metric_value
+
+    benchmark_predictions = pd.read_csv(
+        benchmark_run_root / PREDICTIONS_TEST_PRIMARY_FILENAME,
+        dtype={"DateTime": "string"},
+        low_memory=False,
+    )
+    rows: list[dict[str, Any]] = []
+    rng = np.random.default_rng(42)
+    for target in ("call", "put"):
+        v1 = benchmark_predictions.loc[
+            (benchmark_predictions["stage"] == "test_primary")
+            & (benchmark_predictions["target"] == target)
+            & (benchmark_predictions["model"] == "lorentzian_knn")
+            & benchmark_predictions["y_pred"].notna()
+        ].copy()
+        v2 = current_predictions_frame.loc[
+            (current_predictions_frame["stage"] == "test_primary")
+            & (current_predictions_frame["target"] == target)
+            & (current_predictions_frame["model"] == "lorentzian_knn")
+            & current_predictions_frame["y_pred"].notna()
+        ].copy()
+        day_deltas: list[float] = []
+        for trade_date in sorted(set(v1["trade_date"].astype(str)) & set(v2["trade_date"].astype(str))):
+            v1_day = v1.loc[v1["trade_date"].astype(str) == trade_date]
+            v2_day = v2.loc[v2["trade_date"].astype(str) == trade_date]
+            if v1_day.empty or v2_day.empty:
+                continue
+            v1_value = _metric_value("macro_f1", v1_day["y_true"].astype(int).to_numpy(), v1_day["y_pred"].astype(int).to_numpy())
+            v2_value = _metric_value("macro_f1", v2_day["y_true"].astype(int).to_numpy(), v2_day["y_pred"].astype(int).to_numpy())
+            if np.isfinite(v1_value) and np.isfinite(v2_value):
+                day_deltas.append(float(v2_value - v1_value))
+        deltas = np.asarray(day_deltas, dtype=np.float64)
+        if deltas.size == 0:
+            mean_delta = ci_low = ci_high = float("nan")
+        else:
+            samples = rng.choice(deltas, size=(bootstrap_samples, deltas.size), replace=True).mean(axis=1)
+            mean_delta = float(deltas.mean())
+            ci_low = float(np.quantile(samples, 0.025))
+            ci_high = float(np.quantile(samples, 0.975))
+        rows.append(
+            {
+                "target": target,
+                "metric_name": "day_level_macro_f1_delta_v2_minus_v1",
+                "days": int(deltas.size),
+                "mean_delta": mean_delta,
+                "bootstrap_ci_low": ci_low,
+                "bootstrap_ci_high": ci_high,
+            }
+        )
+    return pd.DataFrame.from_records(rows)
+
+
 def _analysis_markdown_v2(
     *,
     run_id: str,
@@ -908,11 +941,9 @@ def _analysis_markdown_v2(
     call_neutral_delta = comparison_value("call", "class_0_recall", "delta_v2_minus_v1")
     put_neutral_delta = comparison_value("put", "class_0_recall", "delta_v2_minus_v1")
     promote = (
-        aggregate_macro_delta > 0.0
-        and call_macro_delta >= -0.005
-        and put_macro_delta >= -0.005
-        and call_neutral_delta >= -0.02
-        and put_neutral_delta >= -0.02
+        aggregate_macro_delta >= 0.005
+        and call_macro_delta >= -0.002
+        and put_macro_delta >= -0.002
     )
     verdict = "PROMOTE V2" if promote else "KEEP V1 AS BENCHMARK"
 
@@ -1042,6 +1073,8 @@ def _verify_saved_models_v2(run_root: Path) -> list[str]:
             reference_regime_matrix=payload["reference_regime_matrix"],
             query_regime_matrix=test_frame[REGIME_BUCKET_COLUMNS].to_numpy(dtype=np.float32),
             regime_lambda=float(selected_config.get("regime_lambda", 0.0)),
+            feature_weights=payload.get("feature_weights"),
+            vote_weighting=str(selected_config.get("vote_weighting", "uniform")),
         )
         if not np.array_equal(stored["y_pred"].to_numpy(dtype=np.float64), y_pred_new):
             issues.append(f"{filename}: reproduced test_primary predictions do not match stored y_pred")
@@ -1091,6 +1124,7 @@ def verify_training_run_v2(run_root: Path) -> dict[str, Any]:
         V2_VS_V1_COMPARISON_FILENAME,
         REGIME_FILTER_DIAGNOSTICS_FILENAME,
         FEATURE_ABLATION_SUMMARY_FILENAME,
+        STATISTICAL_CHECKS_FILENAME,
         V2_TEST_ANALYSIS_FILENAME,
     ]
     for filename in required_files:
@@ -1131,6 +1165,8 @@ def verify_training_run_v2(run_root: Path) -> dict[str, Any]:
             "target",
             "feature_set",
             "distance_mode",
+            "distance_profile",
+            "vote_weighting",
             "candidate_spacing",
             "regime_lambda",
             "k",
@@ -1166,6 +1202,10 @@ def verify_training_run_v2(run_root: Path) -> dict[str, Any]:
                 )
             if "regime_lambda" not in payload:
                 issues.append(f"selected_models.json target {target} missing regime_lambda")
+            if "distance_profile" not in payload:
+                issues.append(f"selected_models.json target {target} missing distance_profile")
+            if "vote_weighting" not in payload:
+                issues.append(f"selected_models.json target {target} missing vote_weighting")
 
     freeze_report: dict[str, Any] | None = None
     if (run_root / FREEZE_REPORT_FILENAME).exists():
@@ -1408,6 +1448,8 @@ def train_lorentzian_suite_v2(
         candidate_spacing: int,
         mode: str,
         regime_lambda: float,
+        distance_profile: str,
+        vote_weighting: str,
     ) -> tuple[np.ndarray, np.ndarray]:
         from lorentzian_v1 import _static_topk_neighbors, _vote_from_neighbor_labels
 
@@ -1417,10 +1459,13 @@ def train_lorentzian_suite_v2(
             *scope,
             stage_name,
             mode,
+            distance_profile,
+            vote_weighting,
             int(candidate_spacing),
             float(regime_lambda),
             int(k),
         )
+        feature_weights = _feature_weights_for_profile(feature_sets[feature_set_name], distance_profile)
         if key not in static_topk_cache:
             static_topk_cache[key] = _static_topk_neighbors(
                 X_reference,
@@ -1435,8 +1480,9 @@ def train_lorentzian_suite_v2(
                 reference_regime_matrix=reference_regime,
                 query_regime_matrix=query_regime,
                 regime_lambda=float(regime_lambda),
+                feature_weights=feature_weights,
             )
-        top_indices, _ = static_topk_cache[key]
+        top_indices, top_distances = static_topk_cache[key]
         if top_indices.shape[1] == 0:
             return (
                 np.full(X_query.shape[0], np.nan, dtype=np.float64),
@@ -1447,6 +1493,8 @@ def train_lorentzian_suite_v2(
             neighbor_labels,
             k=k,
             vote_threshold=vote_threshold,
+            neighbor_distances=top_distances,
+            vote_weighting=vote_weighting,
         )
 
     def cached_walkforward_distance_predictions(
@@ -1462,6 +1510,8 @@ def train_lorentzian_suite_v2(
         candidate_spacing: int,
         mode: str,
         regime_lambda: float,
+        distance_profile: str,
+        vote_weighting: str,
     ) -> tuple[np.ndarray, np.ndarray]:
         key = (
             "walkforward",
@@ -1469,12 +1519,16 @@ def train_lorentzian_suite_v2(
             feature_set_name,
             target,
             mode,
+            distance_profile,
+            vote_weighting,
             int(candidate_spacing),
             float(regime_lambda),
             int(k),
             int(vote_threshold),
             tuple(eval_positions.tolist()),
         )
+        feature_columns_local = feature_sets[feature_set_name]
+        feature_weights = _feature_weights_for_profile(feature_columns_local, distance_profile)
         if key not in walkforward_topk_cache:
             y_pred, score = _walkforward_distance_predictions(
                 X,
@@ -1491,6 +1545,8 @@ def train_lorentzian_suite_v2(
                 distance_device=distance_backend.resolved_device,
                 regime_matrix=regime_matrix,
                 regime_lambda=float(regime_lambda),
+                feature_weights=feature_weights,
+                vote_weighting=vote_weighting,
             )
             walkforward_topk_cache[key] = (y_pred, score)
         return walkforward_topk_cache[key]
@@ -1502,6 +1558,8 @@ def train_lorentzian_suite_v2(
         feature_set_name: str,
         mode: str,
         regime_lambda: float,
+        distance_profile: str,
+        vote_weighting: str,
         selected_config: dict[str, Any],
     ) -> None:
         assets = get_target_assets(feature_set_name, target)
@@ -1522,6 +1580,8 @@ def train_lorentzian_suite_v2(
             candidate_spacing=int(selected_config["candidate_spacing"]),
             mode=mode,
             regime_lambda=float(regime_lambda),
+            distance_profile=distance_profile,
+            vote_weighting=vote_weighting,
         )
         train_eval_frame = assets["train_frame"].iloc[train_positions].reset_index(drop=True)
         prediction_frame = _prediction_frame(
@@ -1566,6 +1626,8 @@ def train_lorentzian_suite_v2(
             candidate_spacing=int(selected_config["candidate_spacing"]),
             mode=mode,
             regime_lambda=float(regime_lambda),
+            distance_profile=distance_profile,
+            vote_weighting=vote_weighting,
         )
         prediction_frame = _prediction_frame(
             assets["validation_frame"],
@@ -1625,6 +1687,8 @@ def train_lorentzian_suite_v2(
                 candidate_spacing=int(selected_config["candidate_spacing"]),
                 mode=mode,
                 regime_lambda=float(regime_lambda),
+                distance_profile=distance_profile,
+                vote_weighting=vote_weighting,
             )
             prediction_frame = _prediction_frame(
                 assets["test_frame"],
@@ -1667,16 +1731,20 @@ def train_lorentzian_suite_v2(
             model_name="lorentzian_knn",
             target=target,
             feature_set_name=selected["feature_set"],
-            mode="lorentzian",
+            mode=str(selected.get("distance_mode", "lorentzian")),
             regime_lambda=float(selected["regime_lambda"]),
+            distance_profile=str(selected.get("distance_profile", "unweighted")),
+            vote_weighting=str(selected.get("vote_weighting", "uniform")),
             selected_config=selected,
         )
         evaluate_knn_variant(
             model_name="lorentzian_knn_no_regime",
             target=target,
             feature_set_name=selected["feature_set"],
-            mode="lorentzian",
+            mode=str(selected.get("distance_mode", "lorentzian")),
             regime_lambda=0.0,
+            distance_profile=str(selected.get("distance_profile", "unweighted")),
+            vote_weighting=str(selected.get("vote_weighting", "uniform")),
             selected_config=selected_no_regime,
         )
 
@@ -1685,8 +1753,10 @@ def train_lorentzian_suite_v2(
                 model_name="lorentzian_knn_ablation",
                 target=target,
                 feature_set_name=feature_set_name,
-                mode="lorentzian",
+                mode=str(selected.get("distance_mode", "lorentzian")),
                 regime_lambda=float(selected["regime_lambda"]),
+                distance_profile=str(selected.get("distance_profile", "unweighted")),
+                vote_weighting=str(selected.get("vote_weighting", "uniform")),
                 selected_config=selected,
             )
 
@@ -2002,6 +2072,8 @@ def train_lorentzian_suite_v2(
                     feature_set_name=selected["feature_set"],
                     mode="manhattan",
                     regime_lambda=0.0,
+                    distance_profile="unweighted",
+                    vote_weighting="uniform",
                     selected_config=selected_no_regime,
                 )
 
@@ -2025,6 +2097,10 @@ def train_lorentzian_suite_v2(
         current_metrics_frame=metrics_frame,
         current_predictions_frame=predictions_frame,
     )
+    statistical_checks_frame = _day_level_statistical_checks(
+        benchmark_run_root=benchmark_run_root,
+        current_predictions_frame=predictions_frame,
+    )
 
     run_config = {
         "run_id": run_id,
@@ -2041,8 +2117,11 @@ def train_lorentzian_suite_v2(
         "require_gpu": require_gpu,
         "include_baselines": include_baselines,
         "include_ablations": include_ablations,
+        "experiment_stage": "V2a" if bundle.manifest.get("label_mode", "fixed") == "fixed" else "V2b",
+        "label_mode": bundle.manifest.get("label_mode", "fixed"),
         "tuning_feature_set": tuning_feature_set_name,
         "ablation_feature_sets": ablation_feature_set_names,
+        "retrieval_candidates": _retrieval_candidates(include_group_weighted=True),
         "k_grid": k_grid,
         "vote_threshold_grid": vote_threshold_grid,
         "candidate_spacing_grid": candidate_spacing_grid,
@@ -2064,6 +2143,7 @@ def train_lorentzian_suite_v2(
     feature_ablation_summary.to_csv(run_root / FEATURE_ABLATION_SUMMARY_FILENAME, index=False)
     regime_filter_diagnostics.to_csv(run_root / REGIME_FILTER_DIAGNOSTICS_FILENAME, index=False)
     comparison_frame.to_csv(run_root / V2_VS_V1_COMPARISON_FILENAME, index=False)
+    statistical_checks_frame.to_csv(run_root / STATISTICAL_CHECKS_FILENAME, index=False)
     _write_stage_sliced_artifacts(run_root, metrics_frame, predictions_frame, confusion_frame)
 
     for target, filename in (("call", MODEL_CALL_FILENAME), ("put", MODEL_PUT_FILENAME)):

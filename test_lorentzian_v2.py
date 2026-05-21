@@ -33,6 +33,8 @@ from lorentzian_v1 import (
     TRAINING_VERIFICATION_FILENAME,
     VALIDATION_GRID_FILENAME,
     _static_distance_predictions,
+    _distance_chunk,
+    _vote_from_neighbor_labels,
     load_feature_dataset,
 )
 from lorentzian_v2 import (
@@ -52,17 +54,36 @@ from lorentzian_v2 import (
 
 class LorentzianV2UnitTests(unittest.TestCase):
 
+    def test_group_weighted_distance_math(self) -> None:
+        query = np.array([[0.0, 0.0, 0.0]], dtype=np.float32)
+        reference = np.array([[1.0, 3.0, 7.0]], dtype=np.float32)
+        weights = np.array([0.5, 0.5, 1.0], dtype=np.float32)
+        actual = _distance_chunk(query, reference, mode="lorentzian", feature_weights=weights)
+        expected = 0.5 * np.log1p(1.0) + 0.5 * np.log1p(3.0) + np.log1p(7.0)
+        self.assertAlmostEqual(float(actual[0, 0]), float(expected), places=7)
+
+    def test_inverse_distance_voting_prefers_closer_neighbor(self) -> None:
+        labels = np.array([[-1, 1]], dtype=np.int64)
+        distances = np.array([[10.0, 1.0]], dtype=np.float64)
+        pred, score = _vote_from_neighbor_labels(
+            labels,
+            k=2,
+            vote_threshold=0,
+            neighbor_distances=distances,
+            vote_weighting="inverse_distance",
+        )
+        self.assertEqual(int(pred[0]), 1)
+        self.assertGreater(float(score[0]), 0.0)
+
     def test_build_feature_sets_v2_are_non_empty_and_default_safe(self) -> None:
         bundle = load_feature_dataset(CANONICAL_FEATURE_V2_DATASET_ROOT)
         feature_sets = build_feature_sets_v2(bundle.manifest)
         self.assertIn("full_v2_default", feature_sets)
-        self.assertIn("v2_no_formal_fractal", feature_sets)
+        self.assertIn("v2_plus_formal_fractal", feature_sets)
+        self.assertIn("v2_plus_repaired_roughness", feature_sets)
         self.assertIn("v2_no_relational_clustering", feature_sets)
         self.assertIn("v2_v1_compatible_features", feature_sets)
-        self.assertGreater(
-            len(feature_sets["full_v2_default"]),
-            len(feature_sets["v2_v1_compatible_features"]),
-        )
+        self.assertGreaterEqual(len(feature_sets["v2_plus_formal_fractal"]), len(feature_sets["full_v2_default"]))
         for columns in feature_sets.values():
             self.assertTrue(columns)
             self.assertNotIn("call_label", columns)
