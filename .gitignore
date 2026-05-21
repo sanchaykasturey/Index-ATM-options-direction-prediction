@@ -30,7 +30,10 @@ MANIFEST
 
 #Plans
 plans/
-
+plans/
+plans/*
+!plans/instructions.txt
+v2_output_results/
 # PyInstaller
 #  Usually these files are written by a python script from a template
 #  before PyInstaller builds the exe, so as to inject date/other infos into it.

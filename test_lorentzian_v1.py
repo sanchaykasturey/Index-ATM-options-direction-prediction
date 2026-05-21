@@ -20,7 +20,9 @@ from lorentzian_v1 import (
     train_lorentzian_suite,
     validate_feature_columns,
     verify_training_run,
+    _batched_topk_neighbors,
     _build_validation_grid_for_target,
+    _build_validation_grids_for_targets,
     _prepare_target_frame,
     _select_best_validation_config,
     _static_distance_predictions,
@@ -90,6 +92,77 @@ class LorentzianV1UnitTests(unittest.TestCase):
         self.assertEqual(int(pred[0]), 1)
         self.assertEqual(float(score[0]), 1.0)
 
+    def test_topk_ties_choose_lowest_reference_indices(self) -> None:
+        X_reference = np.array(
+            [
+                [1.0],
+                [-1.0],
+                [1.0],
+                [-1.0],
+            ],
+            dtype=np.float32,
+        )
+        X_query = np.array([[0.0]], dtype=np.float32)
+        top_indices, _ = _batched_topk_neighbors(
+            X_query,
+            X_reference,
+            np.array([0, 1, 2, 3], dtype=np.int64),
+            max_k=2,
+            mode="lorentzian",
+            query_batch_size=1,
+            reference_chunk_size=2,
+            max_workers=1,
+        )
+        self.assertEqual(top_indices[0].tolist(), [0, 1])
+
+    def test_static_distance_predictions_parallel_match_serial(self) -> None:
+        X_reference = np.array(
+            [
+                [0.0, 0.0],
+                [0.1, 0.0],
+                [0.2, 0.1],
+                [1.0, 1.0],
+                [1.1, 1.0],
+                [2.0, 2.0],
+            ],
+            dtype=np.float32,
+        )
+        y_reference = np.array([-1, -1, 1, 1, 1, -1], dtype=np.int64)
+        X_query = np.array(
+            [
+                [0.15, 0.05],
+                [1.05, 1.02],
+                [1.9, 1.8],
+            ],
+            dtype=np.float32,
+        )
+        serial_pred, serial_score = _static_distance_predictions(
+            X_reference,
+            y_reference,
+            X_query,
+            k=2,
+            vote_threshold=0,
+            candidate_spacing=1,
+            mode="lorentzian",
+            query_batch_size=1,
+            reference_chunk_size=2,
+            max_workers=1,
+        )
+        parallel_pred, parallel_score = _static_distance_predictions(
+            X_reference,
+            y_reference,
+            X_query,
+            k=2,
+            vote_threshold=0,
+            candidate_spacing=1,
+            mode="lorentzian",
+            query_batch_size=1,
+            reference_chunk_size=2,
+            max_workers=2,
+        )
+        np.testing.assert_array_equal(parallel_pred, serial_pred)
+        np.testing.assert_allclose(parallel_score, serial_score)
+
     def test_walkforward_predictions_use_only_past_rows(self) -> None:
         X = np.array(
             [
@@ -115,6 +188,45 @@ class LorentzianV1UnitTests(unittest.TestCase):
         self.assertEqual(float(score[0]), -1.0)
         self.assertEqual(int(pred[1]), 1)
         self.assertEqual(float(score[1]), 1.0)
+
+    def test_walkforward_predictions_parallel_match_serial(self) -> None:
+        X = np.array(
+            [
+                [0.0],
+                [0.2],
+                [0.25],
+                [2.0],
+                [2.1],
+                [2.2],
+            ],
+            dtype=np.float32,
+        )
+        y = np.array([-1, -1, 1, 1, 1, -1], dtype=np.int64)
+        eval_positions = np.array([1, 2, 3, 4, 5], dtype=np.int64)
+        serial_pred, serial_score = _walkforward_distance_predictions(
+            X,
+            y,
+            eval_positions=eval_positions,
+            k=2,
+            vote_threshold=0,
+            candidate_spacing=1,
+            mode="lorentzian",
+            reference_chunk_size=3,
+            max_workers=1,
+        )
+        parallel_pred, parallel_score = _walkforward_distance_predictions(
+            X,
+            y,
+            eval_positions=eval_positions,
+            k=2,
+            vote_threshold=0,
+            candidate_spacing=1,
+            mode="lorentzian",
+            reference_chunk_size=3,
+            max_workers=2,
+        )
+        np.testing.assert_array_equal(parallel_pred, serial_pred)
+        np.testing.assert_allclose(parallel_score, serial_score)
 
     def test_compute_classification_metrics_reports_coverage(self) -> None:
         frame = pd.DataFrame(
@@ -286,6 +398,62 @@ class LorentzianV1UnitTests(unittest.TestCase):
         )
 
         self.assertGreater(float(call_grid["macro_f1"].iloc[0]), float(put_grid["macro_f1"].iloc[0]))
+
+    def test_combined_validation_grid_matches_target_specific_outputs(self) -> None:
+        frame = pd.DataFrame(
+            {
+                "DateTime": [
+                    "2024-01-01 09:30",
+                    "2024-01-01 09:31",
+                    "2024-01-01 09:32",
+                    "2024-01-02 09:30",
+                ],
+                "trade_date": [
+                    "2024-01-01",
+                    "2024-01-01",
+                    "2024-01-01",
+                    "2024-01-02",
+                ],
+                "minute_index": [0, 1, 2, 0],
+                "split": ["train", "train", "train", "validation"],
+                "dte_numeric": [1, 1, 1, 0],
+                "weekday_numeric": [1, 1, 1, 2],
+                "call_next_ret": [-0.02, 0.02, -0.01, 0.03],
+                "put_next_ret": [-0.02, 0.02, -0.01, 0.03],
+                "call_label": [-1.0, 1.0, -1.0, 1.0],
+                "put_label": [-1.0, np.nan, -1.0, 1.0],
+                "z_feature": [0.0, 10.0, 0.2, 9.9],
+            }
+        )
+        combined = _build_validation_grids_for_targets(
+            frame,
+            feature_columns=["z_feature"],
+            targets=("call", "put"),
+            feature_set_name="full_v1_default",
+            k_grid=[1],
+            vote_threshold_grid=[0],
+            candidate_spacing_grid=[1],
+            query_batch_size=1,
+            reference_chunk_size=2,
+        ).sort_values(["target", "k", "vote_threshold"]).reset_index(drop=True)
+        expected = pd.concat(
+            [
+                _build_validation_grid_for_target(
+                    frame,
+                    feature_columns=["z_feature"],
+                    target=target,
+                    feature_set_name="full_v1_default",
+                    k_grid=[1],
+                    vote_threshold_grid=[0],
+                    candidate_spacing_grid=[1],
+                    query_batch_size=1,
+                    reference_chunk_size=2,
+                )
+                for target in ("call", "put")
+            ],
+            ignore_index=True,
+        ).sort_values(["target", "k", "vote_threshold"]).reset_index(drop=True)
+        pd.testing.assert_frame_equal(combined, expected)
 
     def test_select_best_validation_config_uses_deterministic_tiebreakers(self) -> None:
         grid = pd.DataFrame(

@@ -55,7 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--query-batch-size",
         type=int,
-        default=8,
+        default=32,
         help="Query batch size for static distance evaluation.",
     )
     parser.add_argument(
@@ -63,6 +63,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=512,
         help="Reference chunk size for exact distance evaluation.",
+    )
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=None,
+        help="Optional worker count for exact-distance evaluation. Defaults to auto for --full and 1 for --smoke.",
     )
     return parser
 
@@ -79,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
         train_eval_rows=args.train_eval_rows,
         query_batch_size=args.query_batch_size,
         reference_chunk_size=args.reference_chunk_size,
+        max_workers=args.max_workers,
     )
     run_root = result["run_root"]
     metrics = result["metrics"]
