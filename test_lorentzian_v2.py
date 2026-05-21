@@ -45,6 +45,9 @@ from lorentzian_v2 import (
     REGIME_FILTER_DIAGNOSTICS_FILENAME,
     V2_TEST_ANALYSIS_FILENAME,
     V2_VS_V1_COMPARISON_FILENAME,
+    _default_ablation_feature_set_names_v2,
+    _regime_lambda_grid_for_stage,
+    _resolve_experiment_stage_v2,
     build_feature_sets_v2,
     freeze_v2_dataset,
     train_lorentzian_suite_v2,
@@ -79,6 +82,13 @@ class LorentzianV2UnitTests(unittest.TestCase):
         bundle = load_feature_dataset(CANONICAL_FEATURE_V2_DATASET_ROOT)
         feature_sets = build_feature_sets_v2(bundle.manifest)
         self.assertIn("full_v2_default", feature_sets)
+        self.assertIn("v2_full_gated_default", feature_sets)
+        self.assertIn("v2_compact_base", feature_sets)
+        self.assertIn("v2_base_plus_multiscale_rv", feature_sets)
+        self.assertIn("v2_base_plus_acf_clustering", feature_sets)
+        self.assertIn("v2_base_plus_cross_relational", feature_sets)
+        self.assertIn("v2_base_plus_formal_fractal", feature_sets)
+        self.assertIn("v2_base_plus_repaired_roughness", feature_sets)
         self.assertIn("v2_plus_formal_fractal", feature_sets)
         self.assertIn("v2_plus_repaired_roughness", feature_sets)
         self.assertIn("v2_no_relational_clustering", feature_sets)
@@ -90,6 +100,40 @@ class LorentzianV2UnitTests(unittest.TestCase):
             self.assertNotIn("put_label", columns)
             self.assertNotIn("call_next_ret", columns)
             self.assertNotIn("put_next_ret", columns)
+
+    def test_default_ablation_feature_sets_exist_and_exclude_primary(self) -> None:
+        bundle = load_feature_dataset(CANONICAL_FEATURE_V2_DATASET_ROOT)
+        feature_sets = build_feature_sets_v2(bundle.manifest)
+        ablations = _default_ablation_feature_set_names_v2(feature_sets)
+        self.assertEqual(
+            ablations,
+            [
+                "v2_v1_compatible_features",
+                "v2_base_plus_multiscale_rv",
+                "v2_base_plus_acf_clustering",
+                "v2_base_plus_cross_relational",
+                "v2_base_plus_formal_fractal",
+                "v2_base_plus_repaired_roughness",
+            ],
+        )
+        self.assertNotIn("full_v2_default", ablations)
+
+    def test_resolve_experiment_stage_matches_plan(self) -> None:
+        self.assertEqual(
+            _resolve_experiment_stage_v2(label_mode="fixed", requested_stage="auto"),
+            "v2a",
+        )
+        self.assertEqual(
+            _resolve_experiment_stage_v2(label_mode="combined_dynamic", requested_stage="auto"),
+            "v2c",
+        )
+        self.assertEqual(_regime_lambda_grid_for_stage(smoke=False, experiment_stage="v2a"), [0.0])
+        self.assertEqual(_regime_lambda_grid_for_stage(smoke=False, experiment_stage="v2b"), [0.0])
+        self.assertGreater(len(_regime_lambda_grid_for_stage(smoke=False, experiment_stage="v2c")), 1)
+        with self.assertRaises(ValueError):
+            _resolve_experiment_stage_v2(label_mode="fixed", requested_stage="v2c")
+        with self.assertRaises(ValueError):
+            _resolve_experiment_stage_v2(label_mode="combined_dynamic", requested_stage="v2a")
 
     def test_lambda_zero_matches_plain_lorentzian(self) -> None:
         X_reference = np.array(
@@ -348,13 +392,15 @@ class LorentzianV2IntegrationTests(unittest.TestCase):
             self.assertEqual(run_config["requested_distance_device"], "cpu")
             self.assertEqual(run_config["resolved_distance_device"], "cpu")
             self.assertEqual(run_config["distance_backend"], "numpy")
+            self.assertEqual(run_config["experiment_stage"], "V2a")
+            self.assertEqual(run_config["regime_lambda_grid"], [0.0])
 
             comparison = pd.read_csv(run_root / V2_VS_V1_COMPARISON_FILENAME)
             self.assertFalse(comparison.empty)
             self.assertTrue(((comparison["target"] == "aggregate_avg") & (comparison["metric_name"] == "macro_f1")).any())
 
             call_payload = json.loads((run_root / SELECTED_MODELS_FILENAME).read_text(encoding="utf-8"))["call"]
-            self.assertEqual(call_payload["distance_mode"], "lorentzian")
+            self.assertIn(call_payload["distance_mode"], {"lorentzian", "manhattan"})
 
             model_call = pd.read_csv(run_root / PREDICTIONS_TEST_PRIMARY_FILENAME)
             self.assertIn("lorentzian_knn", set(model_call["model"].astype(str).unique()))

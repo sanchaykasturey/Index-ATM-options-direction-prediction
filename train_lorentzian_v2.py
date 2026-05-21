@@ -7,6 +7,7 @@ from feature_dataset_v2 import CANONICAL_FEATURE_V2_DATASET_ROOT
 from lorentzian_v2 import (
     CANONICAL_LC_V2_OUTPUT_ROOT,
     DEFAULT_V1_BENCHMARK_RUN_ROOT,
+    EXPERIMENT_STAGE_CHOICES,
     train_lorentzian_suite_v2,
 )
 
@@ -103,6 +104,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also run V2 feature ablations. Disabled by default for cloud full training.",
     )
+    parser.add_argument(
+        "--experiment-stage",
+        choices=EXPERIMENT_STAGE_CHOICES,
+        default="auto",
+        help="Pipeline stage to run: V2a=fixed labels/no regime penalty, V2b=dynamic labels/no regime penalty, V2c=dynamic labels with regime-aware search. Auto selects from dataset label_mode.",
+    )
     return parser
 
 
@@ -125,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
         require_gpu=not args.allow_cpu,
         include_baselines=args.with_baselines,
         include_ablations=args.with_ablations,
+        experiment_stage=args.experiment_stage,
     )
     run_root = result["run_root"]
     metrics = result["metrics"]

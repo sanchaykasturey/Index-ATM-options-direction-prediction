@@ -124,12 +124,33 @@ GPU_BATCH_PRESETS = {
     "l4": {"query_batch_size": 128, "reference_chunk_size": 2048},
     "l40s": {"query_batch_size": 256, "reference_chunk_size": 4096},
 }
+EXPERIMENT_STAGE_CHOICES = ("auto", "v2a", "v2b", "v2c")
+GROUP_WEIGHT_PROFILES: dict[str, dict[str, float]] = {
+    "group_weighted": {},
+    "group_v1_core_emphasis": {"v1_core_state": 1.5},
+    "group_multiscale_emphasis": {"multiscale_volatility": 1.5},
+    "group_clustering_emphasis": {"clustering_relational": 1.5},
+    "group_cross_relational_emphasis": {"cross_relational": 1.5},
+}
 
 
 def _load_v1_default_feature_columns() -> list[str]:
     manifest_path = CANONICAL_FEATURE_V2_DATASET_ROOT.parent / "atm-options-state-features-v1" / FEATURE_MANIFEST_FILENAME
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     return list(manifest["default_model_feature_columns"])
+
+
+def _feature_family_name(column: str) -> str:
+    raw = column[2:] if column.startswith("z_") else column
+    if raw.startswith("weekday_") or raw in {"is_expiry_day", "is_near_expiry", "dte_numeric", "dte_inverse"}:
+        return "calendar_expiry"
+    if "rv_scale" in raw or "rv_8_to_24" in raw or "rv_3_to_24" in raw or "log_rv_24" in raw:
+        return "multiscale_volatility"
+    if "acf_mean" in raw or "high_change" in raw or "top3_abs_delta" in raw:
+        return "clustering_relational"
+    if "minus" in raw or "corr" in raw or "same_sign" in raw or "opposite_sign" in raw:
+        return "cross_relational"
+    return "v1_core_state"
 
 
 def _try_read_csv(
@@ -225,7 +246,6 @@ def freeze_v2_dataset(
 
 def build_feature_sets_v2(manifest: dict[str, Any]) -> dict[str, list[str]]:
     default_columns = list(manifest["default_model_feature_columns"])
-    default_set = set(default_columns)
     unpruned_columns = list(manifest.get("unpruned_default_model_feature_columns", default_columns))
     v1_default_columns = set(_load_v1_default_feature_columns())
     market_texture_features = list(manifest["feature_groups"]["market_texture_features"])
@@ -244,16 +264,39 @@ def build_feature_sets_v2(manifest: dict[str, Any]) -> dict[str, list[str]]:
     formal_z = {f"z_{column}" for column in formal_raw}
     roughness_z = {f"z_{column}" for column in market_texture_features if "roughness" in column}
     relational_clustering_z = {f"z_{column}" for column in relational_clustering_raw}
+    base_columns = _ordered_subset(
+        unpruned_columns,
+        set(unpruned_columns) & v1_default_columns,
+    )
+    base_set = set(base_columns)
+    multiscale_default = [
+        column for column in default_columns
+        if _feature_family_name(column) == "multiscale_volatility" and column not in base_set
+    ]
+    clustering_default = [
+        column for column in default_columns
+        if _feature_family_name(column) == "clustering_relational" and column not in base_set
+    ]
+    cross_default = [
+        column for column in default_columns
+        if _feature_family_name(column) == "cross_relational" and column not in base_set
+    ]
 
     feature_sets = {
         "full_v2_default": list(default_columns),
+        "v2_full_gated_default": list(default_columns),
+        "v2_compact_base": list(base_columns),
+        "v2_base_plus_multiscale_rv": list(dict.fromkeys([*base_columns, *multiscale_default])),
+        "v2_base_plus_acf_clustering": list(dict.fromkeys([*base_columns, *clustering_default])),
+        "v2_base_plus_cross_relational": list(dict.fromkeys([*base_columns, *cross_default])),
+        "v2_base_plus_formal_fractal": list(dict.fromkeys([*base_columns, *sorted(formal_z & all_zscore_features)])),
+        "v2_base_plus_repaired_roughness": list(
+            dict.fromkeys([*base_columns, *sorted(roughness_z & all_zscore_features)])
+        ),
         "v2_plus_formal_fractal": list(dict.fromkeys([*default_columns, *sorted(formal_z & all_zscore_features)])),
         "v2_plus_repaired_roughness": list(dict.fromkeys([*default_columns, *sorted(roughness_z & all_zscore_features)])),
         "v2_no_relational_clustering": [column for column in default_columns if column not in relational_clustering_z],
-        "v2_v1_compatible_features": _ordered_subset(
-            unpruned_columns,
-            set(unpruned_columns) & v1_default_columns,
-        ),
+        "v2_v1_compatible_features": list(base_columns),
     }
     manifest_columns = {
         column
@@ -271,6 +314,50 @@ def build_feature_sets_v2(manifest: dict[str, Any]) -> dict[str, list[str]]:
         if forbidden:
             raise ValueError(f"Feature set {name} contains forbidden columns: {forbidden[:5]}")
     return feature_sets
+
+
+def _default_ablation_feature_set_names_v2(feature_sets: dict[str, list[str]]) -> list[str]:
+    ordered_names = [
+        "v2_v1_compatible_features",
+        "v2_base_plus_multiscale_rv",
+        "v2_base_plus_acf_clustering",
+        "v2_base_plus_cross_relational",
+        "v2_base_plus_formal_fractal",
+        "v2_base_plus_repaired_roughness",
+    ]
+    missing = [name for name in ordered_names if name not in feature_sets]
+    if missing:
+        raise ValueError(f"Missing required V2 ablation feature sets: {missing}")
+    return ordered_names
+
+
+def _resolve_experiment_stage_v2(
+    *,
+    label_mode: str,
+    requested_stage: str,
+) -> str:
+    stage = str(requested_stage).lower()
+    if stage not in EXPERIMENT_STAGE_CHOICES:
+        raise ValueError(f"experiment_stage must be one of {EXPERIMENT_STAGE_CHOICES}")
+    dynamic_labels = label_mode != "fixed"
+    if stage == "auto":
+        return "v2c" if dynamic_labels else "v2a"
+    if stage == "v2a" and dynamic_labels:
+        raise ValueError("V2a requires a dataset built with label_mode='fixed'")
+    if stage in {"v2b", "v2c"} and not dynamic_labels:
+        raise ValueError("V2b/V2c require a dataset built with a dynamic label_mode")
+    return stage
+
+
+def _format_experiment_stage(stage: str) -> str:
+    lowered = stage.lower()
+    return f"V{lowered[1:]}" if lowered.startswith("v") else stage
+
+
+def _regime_lambda_grid_for_stage(*, smoke: bool, experiment_stage: str) -> list[float]:
+    if experiment_stage in {"v2a", "v2b"}:
+        return [0.0]
+    return [0.0, 4.0] if smoke else [0.0, 1.0, 2.0, 4.0, 8.0, 16.0]
 
 
 def _prepare_target_frame_v2(
@@ -317,29 +404,31 @@ def _regime_matrix(frame: pd.DataFrame) -> np.ndarray:
 
 
 def _feature_group_for_distance(column: str) -> str:
-    raw = column[2:] if column.startswith("z_") else column
-    if raw.startswith("weekday_") or raw in {"is_expiry_day", "is_near_expiry", "dte_numeric", "dte_inverse"}:
-        return "calendar_expiry"
-    if "rv_scale" in raw or "rv_8_to_24" in raw or "rv_3_to_24" in raw or "log_rv_24" in raw:
-        return "multiscale_volatility"
-    if "acf_mean" in raw or "high_change" in raw or "top3_abs_delta" in raw:
-        return "clustering_relational"
-    if "minus" in raw or "corr" in raw or "same_sign" in raw or "opposite_sign" in raw:
-        return "cross_relational"
-    return "v1_core_state"
+    return _feature_family_name(column)
 
 
 def _feature_weights_for_profile(feature_columns: list[str], profile: str) -> np.ndarray | None:
     if profile == "unweighted":
         return None
-    if profile != "group_weighted":
+    if profile not in GROUP_WEIGHT_PROFILES:
         raise ValueError(f"Unsupported distance profile: {profile}")
+    profile_multipliers = GROUP_WEIGHT_PROFILES[profile]
     groups: dict[str, list[int]] = {}
     for index, column in enumerate(feature_columns):
         groups.setdefault(_feature_group_for_distance(column), []).append(index)
+    if not groups:
+        return None
+    multipliers = {
+        group_name: float(profile_multipliers.get(group_name, 1.0))
+        for group_name in groups
+    }
+    mean_multiplier = sum(multipliers.values()) / float(len(multipliers))
+    if not np.isfinite(mean_multiplier) or mean_multiplier <= 0.0:
+        raise ValueError(f"Invalid group-weight profile: {profile}")
     weights = np.zeros(len(feature_columns), dtype=np.float32)
-    for indices in groups.values():
-        weights[indices] = 1.0 / float(len(indices))
+    for group_name, indices in groups.items():
+        normalized_multiplier = multipliers[group_name] / mean_multiplier
+        weights[indices] = normalized_multiplier / float(len(indices))
     return weights
 
 
@@ -350,12 +439,13 @@ def _retrieval_candidates(include_group_weighted: bool = True) -> list[dict[str,
         {"distance_mode": "lorentzian", "distance_profile": "unweighted", "vote_weighting": "inverse_distance"},
     ]
     if include_group_weighted:
-        candidates.extend(
-            [
-                {"distance_mode": "lorentzian", "distance_profile": "group_weighted", "vote_weighting": "uniform"},
-                {"distance_mode": "manhattan", "distance_profile": "group_weighted", "vote_weighting": "uniform"},
-            ]
-        )
+        for profile_name in GROUP_WEIGHT_PROFILES:
+            candidates.append(
+                {"distance_mode": "lorentzian", "distance_profile": profile_name, "vote_weighting": "uniform"}
+            )
+            candidates.append(
+                {"distance_mode": "manhattan", "distance_profile": profile_name, "vote_weighting": "uniform"}
+            )
     return candidates
 
 
@@ -1284,6 +1374,7 @@ def train_lorentzian_suite_v2(
     require_gpu: bool = False,
     include_baselines: bool = False,
     include_ablations: bool = False,
+    experiment_stage: str = "auto",
     quiet: bool = False,
 ) -> dict[str, Any]:
     t_total = time.perf_counter()
@@ -1329,17 +1420,24 @@ def train_lorentzian_suite_v2(
     )
 
     feature_sets = build_feature_sets_v2(bundle.manifest)
+    resolved_experiment_stage = _resolve_experiment_stage_v2(
+        label_mode=str(bundle.manifest.get("label_mode", "fixed")),
+        requested_stage=experiment_stage,
+    )
+    _train_log(
+        f"experiment_stage={_format_experiment_stage(resolved_experiment_stage)} label_mode={bundle.manifest.get('label_mode', 'fixed')}",
+        quiet,
+    )
     tuning_feature_set_name = "full_v2_default"
     k_grid = [8, 16] if smoke else [8, 16, 32, 64, 128]
     vote_threshold_grid = [0, 1] if smoke else [0, 1, 2]
     candidate_spacing_grid = [1, 4] if smoke else [1, 2, 4]
-    regime_lambda_grid = [0.0, 4.0] if smoke else [0.0, 1.0, 2.0, 4.0, 8.0, 16.0]
+    regime_lambda_grid = _regime_lambda_grid_for_stage(
+        smoke=smoke,
+        experiment_stage=resolved_experiment_stage,
+    )
     ablation_feature_set_names = (
-        [
-            "v2_no_formal_fractal",
-            "v2_no_relational_clustering",
-            "v2_v1_compatible_features",
-        ]
+        _default_ablation_feature_set_names_v2(feature_sets)
         if include_ablations
         else []
     )
@@ -2117,7 +2215,7 @@ def train_lorentzian_suite_v2(
         "require_gpu": require_gpu,
         "include_baselines": include_baselines,
         "include_ablations": include_ablations,
-        "experiment_stage": "V2a" if bundle.manifest.get("label_mode", "fixed") == "fixed" else "V2b",
+        "experiment_stage": _format_experiment_stage(resolved_experiment_stage),
         "label_mode": bundle.manifest.get("label_mode", "fixed"),
         "tuning_feature_set": tuning_feature_set_name,
         "ablation_feature_sets": ablation_feature_set_names,

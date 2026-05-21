@@ -1152,6 +1152,8 @@ def _is_compact_v2_default_column(column: str) -> bool:
     raw = column[2:]
     if _is_formal_or_roughness_column(raw):
         return False
+    # The compact default intentionally keeps V2 lean: multiscale and selected
+    # cross-relational state stay in, while clustering/instability remains ablation-only.
     selected_markers = (
         "logret_1",
         "absret_1",
@@ -1160,16 +1162,6 @@ def _is_compact_v2_default_column(column: str) -> bool:
         "rv_8_to_24",
         "rv_3_to_24",
         "rv_scale_slope_3_8_24",
-        "absret_acf_mean_1_5",
-        "absret_acf_mean_1_8",
-        "sqret_acf_mean_1_5",
-        "sqret_acf_mean_1_8",
-        "abs_delta_acf_mean_1_5",
-        "abs_delta_acf_mean_1_8",
-        "abs_delta_acf_mean_1_20",
-        "high_change_share_20",
-        "high_change_run_length_20",
-        "top3_abs_delta_share_20",
         "call_minus_idx_rv_scale_slope",
         "put_minus_idx_rv_scale_slope",
         "call_minus_put_rv_scale_slope",
@@ -1197,6 +1189,51 @@ def _get_default_model_feature_columns_v2() -> list[str]:
     return zscore_columns + binary_columns
 
 
+def _default_feature_pruning_priority_v2(
+    column: str,
+    *,
+    v1_default_columns: set[str],
+) -> tuple[int, int, int, int, int, int, str]:
+    raw = column[2:] if column.startswith("z_") else column
+    # Prefer the frozen V1 benchmark subset first, then lower-complexity signals.
+    derived_markers = (
+        "minus",
+        "corr",
+        "same_sign",
+        "opposite_sign",
+        "high_change",
+        "top3_abs_delta",
+        "abs_delta_acf",
+    )
+    multiscale_markers = ("log_rv_24", "rv_8_to_24", "rv_3_to_24", "rv_scale_slope_3_8_24")
+    clustering_markers = (
+        "absret_acf_mean",
+        "sqret_acf_mean",
+        "abs_delta_acf_mean",
+        "high_change",
+        "top3_abs_delta",
+    )
+    if column in v1_default_columns:
+        family_rank = 0
+    elif any(marker in raw for marker in multiscale_markers):
+        family_rank = 1
+    elif any(marker in raw for marker in clustering_markers):
+        family_rank = 2
+    else:
+        family_rank = 3
+    is_calendar_binary = int(raw not in {"is_expiry_day", "is_near_expiry", "weekday_1", "weekday_2", "weekday_3", "weekday_4", "weekday_5"})
+    has_derived_pairwise_structure = int(any(marker in raw for marker in derived_markers))
+    return (
+        int(column not in v1_default_columns),
+        family_rank,
+        is_calendar_binary,
+        has_derived_pairwise_structure,
+        raw.count("_"),
+        len(raw),
+        raw,
+    )
+
+
 def _prune_correlated_default_features(
     df: pd.DataFrame,
     default_columns: list[str],
@@ -1204,10 +1241,18 @@ def _prune_correlated_default_features(
     train = df.loc[df["split"] == "train", default_columns].apply(pd.to_numeric, errors="coerce")
     train = train.replace([np.inf, -np.inf], np.nan).fillna(0.0)
     corr = train.corr().abs()
+    v1_default_columns = set(_load_v1_default_feature_columns_for_v2())
+    ordered_columns = sorted(
+        default_columns,
+        key=lambda column: _default_feature_pruning_priority_v2(
+            column,
+            v1_default_columns=v1_default_columns,
+        ),
+    )
     kept: list[str] = []
     dropped: list[dict[str, Any]] = []
     dropped_set: set[str] = set()
-    for column in default_columns:
+    for column in ordered_columns:
         if column in dropped_set:
             continue
         for kept_column in kept:
@@ -1224,9 +1269,12 @@ def _prune_correlated_default_features(
                 break
         if column not in dropped_set:
             kept.append(column)
-    return kept, {
+    kept_set = set(kept)
+    kept_in_default_order = [column for column in default_columns if column in kept_set]
+    return kept_in_default_order, {
         "method": "train_abs_correlation_prune",
         "threshold": _CORRELATION_PRUNE_THRESHOLD,
+        "selection_policy": "prefer_v1_then_lower_complexity",
         "dropped_features": dropped,
     }
 
@@ -1279,7 +1327,7 @@ def build_feature_manifest_v2(
         "unpruned_default_model_feature_columns": sorted(unpruned_default_columns),
         "default_feature_policy": {
             "name": "v2_gated_compact_default",
-            "description": "V1 default subset plus lagged returns, multiscale volatility, ACF/clustering, and selected cross-relational state; formal fractal and roughness are ablation-only.",
+            "description": "V1 default subset plus lagged returns, multiscale volatility, and selected cross-relational state; clustering, formal fractal, and roughness are ablation-only.",
         },
         "correlation_pruning": pruning_payload,
         "train_only_clipping": clipping_metadata or {},

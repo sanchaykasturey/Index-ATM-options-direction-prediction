@@ -24,6 +24,7 @@ from feature_dataset_v2 import (
     REGIME_THRESHOLDS_FILENAME,
     SPLIT_EXPORTS_DIRNAME,
     _mean_autocorr_raw,
+    _prune_correlated_default_features,
     _rolling_high_change_run_length,
     _rolling_high_change_share_full_window,
     _rolling_mean_autocorr_full_window,
@@ -342,9 +343,27 @@ class FeatureDatasetV2Tests(unittest.TestCase):
             self.assertNotIn(column, default_columns)
         self.assertNotIn("z_idx_hurst_q2_1m_30", default_columns)
         self.assertNotIn("z_idx_log_rv3_roughness_20", default_columns)
+        self.assertNotIn("z_idx_absret_acf_mean_1_8", default_columns)
+        self.assertNotIn("z_idx_minus_call_bb9_pos_high_change_share_20", default_columns)
         self.assertIn("correlation_pruning", manifest)
         self.assertIn("z_idx_rv_scale_slope_3_8_24", set(manifest["unpruned_default_model_feature_columns"]))
         self.assertIn("weekday_3", default_columns)
+
+    def test_correlation_pruning_prefers_v1_subset_feature(self) -> None:
+        df = pd.DataFrame(
+            {
+                "split": ["train", "train", "train", "train"],
+                "z_idx_logret_1": [0.1, 0.2, 0.3, 0.4],
+                "z_call_minus_idx_rv_scale_slope": [0.1, 0.2, 0.3, 0.4],
+            }
+        )
+        kept, metadata = _prune_correlated_default_features(
+            df,
+            ["z_idx_logret_1", "z_call_minus_idx_rv_scale_slope"],
+        )
+        self.assertEqual(kept, ["z_idx_logret_1"])
+        self.assertEqual(metadata["selection_policy"], "prefer_v1_then_lower_complexity")
+        self.assertEqual(metadata["dropped_features"][0]["kept_feature"], "z_idx_logret_1")
 
 
 class FeatureDatasetV2IntegrationTests(unittest.TestCase):
