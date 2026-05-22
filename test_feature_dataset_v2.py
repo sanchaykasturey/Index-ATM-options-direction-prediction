@@ -133,6 +133,35 @@ class FeatureDatasetV2Tests(unittest.TestCase):
             df.loc[row, "call_rv_scale_slope_3_8_24"] - df.loc[row, "idx_rv_scale_slope_3_8_24"],
             places=10,
         )
+        idx_window = df.iloc[row - 19 : row + 1]["idx_logret_1"].to_numpy(dtype=np.float64)
+        call_window = df.iloc[row - 19 : row + 1]["call_logret_1"].to_numpy(dtype=np.float64)
+        put_window = df.iloc[row - 19 : row + 1]["put_logret_1"].to_numpy(dtype=np.float64)
+        idx_centered = idx_window - idx_window.mean()
+        denom = float(np.sum(idx_centered ** 2))
+        expected_call_beta = 0.0 if denom <= 1.0e-12 else float(np.sum(idx_centered * (call_window - call_window.mean())) / denom)
+        expected_put_beta = 0.0 if denom <= 1.0e-12 else float(np.sum(idx_centered * (put_window - put_window.mean())) / denom)
+        self.assertAlmostEqual(df.loc[row, "call_idx_beta_20"], expected_call_beta, places=10)
+        self.assertAlmostEqual(df.loc[row, "put_idx_beta_20"], expected_put_beta, places=10)
+        self.assertAlmostEqual(
+            df.loc[row, "call_resid_vs_idx_1"],
+            df.loc[row, "call_logret_1"] - df.loc[row, "call_idx_beta_20"] * df.loc[row, "idx_logret_1"],
+            places=10,
+        )
+        self.assertAlmostEqual(
+            df.loc[row, "put_resid_vs_idx_1"],
+            df.loc[row, "put_logret_1"] - df.loc[row, "put_idx_beta_20"] * df.loc[row, "idx_logret_1"],
+            places=10,
+        )
+        self.assertAlmostEqual(
+            df.loc[row, "option_common_shock_1"],
+            0.5 * (df.loc[row, "call_logret_1"] + df.loc[row, "put_logret_1"]),
+            places=10,
+        )
+        self.assertAlmostEqual(
+            df.loc[row, "option_directional_spread_1"],
+            df.loc[row, "call_logret_1"] - df.loc[row, "put_logret_1"],
+            places=10,
+        )
         self.assertIn("idx_hurst_q2_1m_30", df.columns)
         self.assertIn("idx_minus_call_bb9_pos_abs_delta_acf_mean_1_20", df.columns)
 
@@ -157,6 +186,12 @@ class FeatureDatasetV2Tests(unittest.TestCase):
             "idx_hurst_q2_1m_30",
             "call_mfdfa_width_1m_30",
             "idx_minus_call_bb9_pos_abs_delta_acf_mean_1_20",
+            "call_idx_beta_20",
+            "put_idx_beta_20",
+            "call_resid_vs_idx_1",
+            "put_resid_vs_idx_1",
+            "option_common_shock_1",
+            "option_directional_spread_1",
         ]
         for column in check_columns:
             pd.testing.assert_series_equal(
@@ -184,6 +219,10 @@ class FeatureDatasetV2Tests(unittest.TestCase):
             "idx_dfa_alpha_1m_30": 28,
             "call_minus_idx_rv_scale_slope": 22,
             "call_minus_idx_hurst_q2_1m_30": 28,
+            "call_idx_beta_20": 18,
+            "put_idx_beta_20": 18,
+            "call_resid_vs_idx_1": 18,
+            "put_resid_vs_idx_1": 18,
             "idx_minus_call_bb9_pos_abs_delta_acf_mean_1_20": 28,
             "idx_minus_call_bb9_pos_high_change_share_20": 48,
             "idx_minus_call_bb9_pos_high_change_run_length_20": 29,
@@ -193,6 +232,19 @@ class FeatureDatasetV2Tests(unittest.TestCase):
                 np.allclose(df.loc[:last_zero_index, column], 0.0),
                 f"{column} should be zero through row {last_zero_index}",
             )
+        self.assertEqual(df.loc[0, "option_common_shock_1"], 0.0)
+        self.assertEqual(df.loc[0, "option_directional_spread_1"], 0.0)
+
+    def test_v2_economic_coupling_warmup_resets_per_day(self) -> None:
+        df = _make_v2_feature_frame(days=2, rows_per_day=80)
+        warmup_rows = df.loc[df["minute_index"] <= 18]
+        for column in (
+            "call_idx_beta_20",
+            "put_idx_beta_20",
+            "call_resid_vs_idx_1",
+            "put_resid_vs_idx_1",
+        ):
+            self.assertTrue((pd.to_numeric(warmup_rows[column], errors="coerce") == 0.0).all(), column)
 
     def test_high_change_features_use_prior_history_thresholds(self) -> None:
         values = np.asarray([1.0, 2.0, 3.0, 4.0, 10.0, 9.0, 8.0, 7.0, 6.0, 5.0], dtype=np.float64)
@@ -338,9 +390,22 @@ class FeatureDatasetV2Tests(unittest.TestCase):
         df = _make_v2_feature_frame(days=1, rows_per_day=120)
         manifest = build_feature_manifest_v2(df)
         default_columns = set(manifest["default_model_feature_columns"])
+        market_texture_columns = set(manifest["feature_groups"]["market_texture_features"])
+        zscore_columns = set(manifest["feature_groups"]["zscore_features"])
         self.assertIn("regime_features", manifest["feature_groups"])
         for column in manifest["feature_groups"]["regime_features"]:
             self.assertNotIn(column, default_columns)
+        for column in (
+            "call_idx_beta_20",
+            "put_idx_beta_20",
+            "call_resid_vs_idx_1",
+            "put_resid_vs_idx_1",
+            "option_common_shock_1",
+            "option_directional_spread_1",
+        ):
+            self.assertIn(column, market_texture_columns)
+            self.assertIn(f"z_{column}", zscore_columns)
+            self.assertNotIn(f"z_{column}", default_columns)
         self.assertNotIn("z_idx_hurst_q2_1m_30", default_columns)
         self.assertNotIn("z_idx_log_rv3_roughness_20", default_columns)
         self.assertNotIn("z_idx_absret_acf_mean_1_8", default_columns)

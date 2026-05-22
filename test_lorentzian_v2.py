@@ -78,6 +78,51 @@ class LorentzianV2UnitTests(unittest.TestCase):
         self.assertEqual(int(pred[0]), 1)
         self.assertGreater(float(score[0]), 0.0)
 
+    def test_class_vote_can_differ_from_legacy_signed_sum(self) -> None:
+        labels = np.array([[1, 1, -1, -1, 0]], dtype=np.int64)
+        legacy_pred, legacy_score = _vote_from_neighbor_labels(
+            labels,
+            k=5,
+            vote_threshold=0,
+            vote_weighting="uniform",
+            vote_rule="legacy_signed_sum",
+        )
+        class_pred, class_score = _vote_from_neighbor_labels(
+            labels,
+            k=5,
+            vote_threshold=0,
+            vote_weighting="uniform",
+            vote_rule="class_vote",
+        )
+        self.assertEqual(int(legacy_pred[0]), 0)
+        self.assertEqual(int(class_pred[0]), -1)
+        self.assertEqual(float(legacy_score[0]), 0.0)
+        self.assertEqual(float(class_score[0]), 0.0)
+
+    def test_native_manhattan_class_vote_matches_sklearn_knn(self) -> None:
+        from sklearn.neighbors import KNeighborsClassifier  # type: ignore
+
+        X_reference = np.array([[0.0], [2.0], [3.0]], dtype=np.float32)
+        y_reference = np.array([-1, 1, 1], dtype=np.int64)
+        X_query = np.array([[2.1], [2.9]], dtype=np.float32)
+        native_pred, _ = _static_distance_predictions(
+            X_reference,
+            y_reference,
+            X_query,
+            k=3,
+            vote_threshold=0,
+            candidate_spacing=1,
+            mode="manhattan",
+            query_batch_size=2,
+            reference_chunk_size=8,
+            distance_device="cpu",
+            vote_rule="class_vote",
+        )
+        sklearn_model = KNeighborsClassifier(metric="manhattan", n_neighbors=3, weights="uniform")
+        sklearn_model.fit(X_reference, y_reference)
+        sklearn_pred = sklearn_model.predict(X_query)
+        np.testing.assert_array_equal(native_pred.astype(np.int64), sklearn_pred.astype(np.int64))
+
     def test_build_feature_sets_v2_are_non_empty_and_default_safe(self) -> None:
         bundle = load_feature_dataset(CANONICAL_FEATURE_V2_DATASET_ROOT)
         feature_sets = build_feature_sets_v2(bundle.manifest)
@@ -93,7 +138,12 @@ class LorentzianV2UnitTests(unittest.TestCase):
         self.assertIn("v2_plus_repaired_roughness", feature_sets)
         self.assertIn("v2_no_relational_clustering", feature_sets)
         self.assertIn("v2_v1_compatible_features", feature_sets)
+        self.assertIn("compact_cross_rel_v1", feature_sets)
+        self.assertIn("compact_fractal_v1", feature_sets)
+        self.assertIn("compact_hybrid_v1", feature_sets)
+        self.assertIn("stacked_hybrid_v1", feature_sets)
         self.assertGreaterEqual(len(feature_sets["v2_plus_formal_fractal"]), len(feature_sets["full_v2_default"]))
+        self.assertLessEqual(len(feature_sets["compact_hybrid_v1"]), 35)
         for columns in feature_sets.values():
             self.assertTrue(columns)
             self.assertNotIn("call_label", columns)
@@ -394,6 +444,7 @@ class LorentzianV2IntegrationTests(unittest.TestCase):
             self.assertEqual(run_config["distance_backend"], "numpy")
             self.assertEqual(run_config["experiment_stage"], "V2a")
             self.assertEqual(run_config["regime_lambda_grid"], [0.0])
+            self.assertEqual(run_config["pipeline_mode"], "legacy")
 
             comparison = pd.read_csv(run_root / V2_VS_V1_COMPARISON_FILENAME)
             self.assertFalse(comparison.empty)
@@ -404,6 +455,59 @@ class LorentzianV2IntegrationTests(unittest.TestCase):
 
             model_call = pd.read_csv(run_root / PREDICTIONS_TEST_PRIMARY_FILENAME)
             self.assertIn("lorentzian_knn", set(model_call["model"].astype(str).unique()))
+        finally:
+            shutil.rmtree(output_root, ignore_errors=True)
+
+    def test_train_suite_v2_recovery_smoke_run_and_verify(self) -> None:
+        if not DEFAULT_V1_BENCHMARK_RUN_ROOT.exists():
+            self.skipTest("Frozen V1 benchmark run is unavailable")
+
+        output_root = Path(".test_tmp_lorentzian_v2_recovery").resolve()
+        shutil.rmtree(output_root, ignore_errors=True)
+        try:
+            result = train_lorentzian_suite_v2(
+                dataset_root=CANONICAL_FEATURE_V2_DATASET_ROOT,
+                output_root=output_root,
+                benchmark_run_root=DEFAULT_V1_BENCHMARK_RUN_ROOT,
+                run_id="smoke-recovery-test",
+                smoke=True,
+                smoke_days_per_split=1,
+                train_eval_rows=10,
+                query_batch_size=4,
+                reference_chunk_size=128,
+                distance_device="cpu",
+                pipeline_mode="recovery",
+                model_families=("rf", "sklearn_knn_manhattan"),
+                feature_bundles=("compact_cross_rel_v1", "stacked_hybrid_v1"),
+                vote_rule="class_vote",
+                use_idx_stack=True,
+                quiet=True,
+            )
+            run_root = result["run_root"]
+            report = verify_training_run_v2(run_root)
+            self.assertEqual(report["summary"]["issues_count"], 0, msg=report["issues"])
+
+            run_config = json.loads((run_root / RUN_CONFIG_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(run_config["pipeline_mode"], "recovery")
+            self.assertEqual(run_config["vote_rule"], "class_vote")
+            self.assertTrue(run_config["use_idx_stack"])
+
+            validation_grid = pd.read_csv(run_root / VALIDATION_GRID_FILENAME)
+            self.assertIn("model_family", validation_grid.columns)
+            self.assertIn("feature_bundle", validation_grid.columns)
+            self.assertIn("vote_rule", validation_grid.columns)
+            self.assertTrue(
+                set(validation_grid["feature_bundle"].astype(str).unique()).issubset({"compact_cross_rel_v1", "stacked_hybrid_v1"})
+            )
+
+            selected_models = json.loads((run_root / SELECTED_MODELS_FILENAME).read_text(encoding="utf-8"))
+            self.assertIn(selected_models["call"]["model_family"], {"rf", "sklearn_knn_manhattan"})
+            self.assertIn(selected_models["put"]["model_family"], {"rf", "sklearn_knn_manhattan"})
+
+            predictions = pd.read_csv(run_root / PREDICTIONS_FILENAME)
+            self.assertIn("model_family", predictions.columns)
+            self.assertIn("feature_bundle", predictions.columns)
+            self.assertIn("confidence_score", predictions.columns)
         finally:
             shutil.rmtree(output_root, ignore_errors=True)
 

@@ -542,11 +542,25 @@ def build_feature_sets(manifest: dict[str, Any]) -> dict[str, list[str]]:
     return feature_sets
 
 
-def validate_feature_columns(columns: list[str], manifest: dict[str, Any]) -> None:
-    default_columns = set(manifest["default_model_feature_columns"])
-    missing = [column for column in columns if column not in default_columns]
+def validate_feature_columns(
+    columns: list[str],
+    manifest: dict[str, Any],
+    *,
+    allow_any_manifest_group: bool = False,
+) -> None:
+    if allow_any_manifest_group:
+        allowed_columns = {
+            column
+            for group_columns in manifest.get("feature_groups", {}).values()
+            if isinstance(group_columns, list)
+            for column in group_columns
+        }
+    else:
+        allowed_columns = set(manifest["default_model_feature_columns"])
+    missing = [column for column in columns if column not in allowed_columns]
     if missing:
-        raise ValueError(f"Selected features are not in manifest default columns: {missing[:5]}")
+        scope = "manifest feature groups" if allow_any_manifest_group else "manifest default columns"
+        raise ValueError(f"Selected features are not in {scope}: {missing[:5]}")
     forbidden = sorted(set(columns) & FORBIDDEN_DEFAULT_FEATURES)
     if forbidden:
         raise ValueError(f"Forbidden leakage-prone columns selected as features: {forbidden}")
@@ -623,7 +637,6 @@ def fit_logistic_regression_baseline(X: np.ndarray, y: np.ndarray) -> dict[str, 
 
         model = LogisticRegression(
             max_iter=2000,
-            multi_class="multinomial",
             solver="lbfgs",
             random_state=42,
         )
@@ -1262,6 +1275,7 @@ def _vote_from_neighbor_labels(
     vote_threshold: int,
     neighbor_distances: np.ndarray | None = None,
     vote_weighting: str = "uniform",
+    vote_rule: str = "legacy_signed_sum",
 ) -> tuple[np.ndarray, np.ndarray]:
     if neighbor_labels.shape[1] == 0:
         return (
@@ -1282,8 +1296,40 @@ def _vote_from_neighbor_labels(
         score = labels.sum(axis=1, dtype=np.float64)
     else:
         raise ValueError(f"Unsupported vote_weighting: {vote_weighting}")
-    prediction = np.where(score > vote_threshold, 1, np.where(score < -vote_threshold, -1, 0))
-    return prediction.astype(np.float64), score
+    if vote_rule == "legacy_signed_sum":
+        prediction = np.where(score > vote_threshold, 1, np.where(score < -vote_threshold, -1, 0))
+        return prediction.astype(np.float64), score
+    if vote_rule != "class_vote":
+        raise ValueError(f"Unsupported vote_rule: {vote_rule}")
+
+    class_weights = np.zeros((labels.shape[0], len(CLASS_LABELS)), dtype=np.float64)
+    for class_index, label in enumerate(CLASS_LABELS):
+        mask = labels == float(label)
+        if vote_weighting == "uniform":
+            class_weights[:, class_index] = mask.sum(axis=1, dtype=np.float64)
+        else:
+            class_weights[:, class_index] = np.where(mask, weights, 0.0).sum(axis=1, dtype=np.float64)
+
+    tie_break_rank = np.asarray(
+        [
+            0 if label == 0 else 1 if abs(label) == 1 else 2
+            for label in CLASS_LABELS
+        ],
+        dtype=np.int64,
+    )
+    prediction = np.zeros(labels.shape[0], dtype=np.float64)
+    confidence = np.zeros(labels.shape[0], dtype=np.float64)
+    for row in range(labels.shape[0]):
+        row_weights = class_weights[row]
+        best_index = max(
+            range(len(CLASS_LABELS)),
+            key=lambda idx: (row_weights[idx], -tie_break_rank[idx], -abs(CLASS_LABELS[idx]), -CLASS_LABELS[idx]),
+        )
+        sorted_weights = np.sort(row_weights)[::-1]
+        second_weight = float(sorted_weights[1]) if sorted_weights.size > 1 else 0.0
+        prediction[row] = float(CLASS_LABELS[best_index])
+        confidence[row] = float(row_weights[best_index] - second_weight)
+    return prediction, confidence
 
 
 def _static_topk_neighbors(
@@ -1341,6 +1387,7 @@ def _static_distance_predictions(
     regime_lambda: float = 0.0,
     feature_weights: np.ndarray | None = None,
     vote_weighting: str = "uniform",
+    vote_rule: str = "legacy_signed_sum",
 ) -> tuple[np.ndarray, np.ndarray]:
     top_indices, top_distances = _static_topk_neighbors(
         X_reference,
@@ -1369,6 +1416,7 @@ def _static_distance_predictions(
         vote_threshold=vote_threshold,
         neighbor_distances=top_distances,
         vote_weighting=vote_weighting,
+        vote_rule=vote_rule,
     )
 
 
@@ -1388,6 +1436,7 @@ def _walkforward_distance_predictions_serial(
     regime_lambda: float = 0.0,
     feature_weights: np.ndarray | None = None,
     vote_weighting: str = "uniform",
+    vote_rule: str = "legacy_signed_sum",
 ) -> tuple[np.ndarray, np.ndarray]:
     predictions = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
     scores = np.full(eval_positions.shape[0], np.nan, dtype=np.float64)
@@ -1434,6 +1483,7 @@ def _walkforward_distance_predictions_serial(
             vote_threshold=vote_threshold,
             neighbor_distances=top_distances,
             vote_weighting=vote_weighting,
+            vote_rule=vote_rule,
         )
         predictions[offset] = prediction[0]
         scores[offset] = score[0]
@@ -1448,6 +1498,7 @@ def _vote_walkforward_neighbors(
     k: int,
     vote_threshold: int,
     vote_weighting: str = "uniform",
+    vote_rule: str = "legacy_signed_sum",
 ) -> tuple[np.ndarray, np.ndarray]:
     predictions = np.full(top_indices.shape[0], np.nan, dtype=np.float64)
     scores = np.full(top_indices.shape[0], np.nan, dtype=np.float64)
@@ -1462,6 +1513,7 @@ def _vote_walkforward_neighbors(
             vote_threshold=vote_threshold,
             neighbor_distances=top_distances[row, valid][np.newaxis, :],
             vote_weighting=vote_weighting,
+            vote_rule=vote_rule,
         )
         predictions[row] = prediction[0]
         scores[row] = score[0]
@@ -1544,6 +1596,7 @@ def _walkforward_distance_predictions_cuda(
     regime_lambda: float = 0.0,
     feature_weights: np.ndarray | None = None,
     vote_weighting: str = "uniform",
+    vote_rule: str = "legacy_signed_sum",
 ) -> tuple[np.ndarray, np.ndarray]:
     top_indices, top_distances = _walkforward_topk_neighbors_cuda(
         X,
@@ -1565,6 +1618,7 @@ def _walkforward_distance_predictions_cuda(
         k=k,
         vote_threshold=vote_threshold,
         vote_weighting=vote_weighting,
+        vote_rule=vote_rule,
     )
 
 
@@ -1586,6 +1640,7 @@ def _walkforward_distance_predictions(
     regime_lambda: float = 0.0,
     feature_weights: np.ndarray | None = None,
     vote_weighting: str = "uniform",
+    vote_rule: str = "legacy_signed_sum",
 ) -> tuple[np.ndarray, np.ndarray]:
     backend = _resolve_distance_backend(distance_device)
     if backend.resolved_device == "cuda":
@@ -1604,6 +1659,7 @@ def _walkforward_distance_predictions(
             regime_lambda=regime_lambda,
             feature_weights=feature_weights,
             vote_weighting=vote_weighting,
+            vote_rule=vote_rule,
         )
 
     max_workers = _resolve_max_workers(max_workers)
@@ -1623,6 +1679,7 @@ def _walkforward_distance_predictions(
             regime_lambda=regime_lambda,
             feature_weights=feature_weights,
             vote_weighting=vote_weighting,
+            vote_rule=vote_rule,
         )
 
     chunks = [
@@ -1647,6 +1704,7 @@ def _walkforward_distance_predictions(
             regime_lambda=regime_lambda,
             feature_weights=feature_weights,
             vote_weighting=vote_weighting,
+            vote_rule=vote_rule,
         )
 
     with ThreadPoolExecutor(max_workers=min(max_workers, len(chunks))) as executor:
@@ -1924,6 +1982,11 @@ def _prediction_frame(
     candidate_spacing: int | None,
     k: int | None,
     vote_threshold: int | None,
+    model_family: str | None = None,
+    feature_bundle: str | None = None,
+    vote_rule: str | None = None,
+    stack_source: str | None = None,
+    confidence_score: np.ndarray | None = None,
 ) -> pd.DataFrame:
     frame = source[
         [
@@ -1947,6 +2010,11 @@ def _prediction_frame(
     frame["vote_threshold"] = np.nan if vote_threshold is None else vote_threshold
     frame["y_pred"] = y_pred
     frame["score"] = score
+    frame["model_family"] = model_family or ""
+    frame["feature_bundle"] = feature_bundle or frame["feature_set"]
+    frame["vote_rule"] = vote_rule or ""
+    frame["stack_source"] = stack_source or ""
+    frame["confidence_score"] = score if confidence_score is None else confidence_score
     return frame
 
 

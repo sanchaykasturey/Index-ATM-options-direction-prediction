@@ -72,6 +72,8 @@ _FRACTAL_FIRST_VALID_INDEX = 29
 _ROUGHNESS8_ON_RV3_FIRST_VALID_INDEX = _RV3_FIRST_VALID_INDEX + 8 - 1
 _ROUGHNESS20_ON_RV3_FIRST_VALID_INDEX = _RV3_FIRST_VALID_INDEX + 20 - 1
 _ROUGHNESS24_ON_ABSRET_MEAN3_FIRST_VALID_INDEX = _RV3_FIRST_VALID_INDEX + 24 - 1
+_ECONOMIC_COUPLING_WINDOW = 20
+_ECONOMIC_COUPLING_FIRST_VALID_INDEX = _ECONOMIC_COUPLING_WINDOW - 1
 _RELATIONAL_HIGH_CHANGE_HISTORY_WINDOW = 30
 _RELATIONAL_HIGH_CHANGE_SHARE_WINDOW = 20
 _RELATIONAL_HIGH_CHANGE_EVENT_FIRST_VALID_INDEX = _RELATIONAL_HIGH_CHANGE_HISTORY_WINDOW
@@ -282,6 +284,29 @@ def _rolling_mean_full_window(values: np.ndarray, window: int) -> np.ndarray:
     result = np.zeros(values.shape[0], dtype=np.float64)
     if values.shape[0] >= window:
         result[window - 1 :] = sums[window - 1 :] / float(window)
+    return result
+
+
+def _rolling_linear_beta_full_window(x: np.ndarray, y: np.ndarray, window: int) -> np.ndarray:
+    x_values = np.asarray(x, dtype=np.float64)
+    y_values = np.asarray(y, dtype=np.float64)
+    result = np.zeros(x_values.shape[0], dtype=np.float64)
+    if x_values.shape[0] < window:
+        return result
+    sum_x = _rolling_sum_full_window(x_values, window)
+    sum_y = _rolling_sum_full_window(y_values, window)
+    sum_xy = _rolling_sum_full_window(x_values * y_values, window)
+    sum_x2 = _rolling_sum_full_window(x_values * x_values, window)
+    centered_numer = sum_xy - (sum_x * sum_y / float(window))
+    centered_denom = sum_x2 - (sum_x * sum_x / float(window))
+    beta = np.divide(
+        centered_numer,
+        centered_denom,
+        out=np.zeros_like(centered_numer),
+        where=centered_denom > EPS,
+    )
+    beta[~np.isfinite(beta)] = 0.0
+    result[window - 1 :] = beta[window - 1 :]
     return result
 
 
@@ -767,6 +792,54 @@ def compute_market_texture_features_v2(df: pd.DataFrame) -> pd.DataFrame:
                 ),
             )
 
+        idx_logret = group["idx_logret_1"].to_numpy(dtype=np.float64)
+        call_logret = group["call_logret_1"].to_numpy(dtype=np.float64)
+        put_logret = group["put_logret_1"].to_numpy(dtype=np.float64)
+        call_idx_beta_20 = _zero_before_first_valid(
+            _rolling_linear_beta_full_window(
+                idx_logret,
+                call_logret,
+                _ECONOMIC_COUPLING_WINDOW,
+            ),
+            _ECONOMIC_COUPLING_FIRST_VALID_INDEX,
+        )
+        put_idx_beta_20 = _zero_before_first_valid(
+            _rolling_linear_beta_full_window(
+                idx_logret,
+                put_logret,
+                _ECONOMIC_COUPLING_WINDOW,
+            ),
+            _ECONOMIC_COUPLING_FIRST_VALID_INDEX,
+        )
+        assign_column("call_idx_beta_20", day_index, call_idx_beta_20)
+        assign_column("put_idx_beta_20", day_index, put_idx_beta_20)
+        assign_column(
+            "call_resid_vs_idx_1",
+            day_index,
+            _zero_before_first_valid(
+                call_logret - call_idx_beta_20 * idx_logret,
+                _ECONOMIC_COUPLING_FIRST_VALID_INDEX,
+            ),
+        )
+        assign_column(
+            "put_resid_vs_idx_1",
+            day_index,
+            _zero_before_first_valid(
+                put_logret - put_idx_beta_20 * idx_logret,
+                _ECONOMIC_COUPLING_FIRST_VALID_INDEX,
+            ),
+        )
+        assign_column(
+            "option_common_shock_1",
+            day_index,
+            0.5 * (call_logret + put_logret),
+        )
+        assign_column(
+            "option_directional_spread_1",
+            day_index,
+            call_logret - put_logret,
+        )
+
     for name, values in new_columns.items():
         df[name] = values
 
@@ -1016,6 +1089,12 @@ def _get_v2_market_texture_feature_names() -> list[str]:
             "call_minus_put_delta_h_q1_q3_1m_30",
             "option_avg_hurst_q2_minus_idx",
             "option_mfdfa_width_imbalance",
+            "call_idx_beta_20",
+            "put_idx_beta_20",
+            "call_resid_vs_idx_1",
+            "put_resid_vs_idx_1",
+            "option_common_shock_1",
+            "option_directional_spread_1",
         ]
     )
 
@@ -1092,6 +1171,10 @@ def _get_v2_zero_warmup_specs() -> list[tuple[str, int]]:
             ("call_minus_put_delta_h_q1_q3_1m_30", _FRACTAL_FIRST_VALID_INDEX - 1),
             ("option_avg_hurst_q2_minus_idx", _FRACTAL_FIRST_VALID_INDEX - 1),
             ("option_mfdfa_width_imbalance", _FRACTAL_FIRST_VALID_INDEX - 1),
+            ("call_idx_beta_20", _ECONOMIC_COUPLING_FIRST_VALID_INDEX - 1),
+            ("put_idx_beta_20", _ECONOMIC_COUPLING_FIRST_VALID_INDEX - 1),
+            ("call_resid_vs_idx_1", _ECONOMIC_COUPLING_FIRST_VALID_INDEX - 1),
+            ("put_resid_vs_idx_1", _ECONOMIC_COUPLING_FIRST_VALID_INDEX - 1),
         ]
     )
 

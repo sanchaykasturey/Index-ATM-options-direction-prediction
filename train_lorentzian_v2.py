@@ -8,6 +8,8 @@ from lorentzian_v2 import (
     CANONICAL_LC_V2_OUTPUT_ROOT,
     DEFAULT_V1_BENCHMARK_RUN_ROOT,
     EXPERIMENT_STAGE_CHOICES,
+    PIPELINE_MODE_CHOICES,
+    VOTE_RULE_CHOICES,
     train_lorentzian_suite_v2,
 )
 
@@ -110,12 +112,49 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Pipeline stage to run: V2a=fixed labels/no regime penalty, V2b=dynamic labels/no regime penalty, V2c=dynamic labels with regime-aware search. Auto selects from dataset label_mode.",
     )
+    parser.add_argument(
+        "--pipeline-mode",
+        choices=PIPELINE_MODE_CHOICES,
+        default="auto",
+        help="Execution path to use. Auto keeps legacy V2a behavior unless recovery controls or V2b/V2c staging are requested.",
+    )
+    parser.add_argument(
+        "--model-families",
+        default=None,
+        help="Comma-separated recovery model families to evaluate, for example lorentzian_knn,manhattan_knn,sklearn_knn_manhattan,hgb,rf.",
+    )
+    parser.add_argument(
+        "--feature-bundles",
+        default=None,
+        help="Comma-separated recovery feature bundles to evaluate, for example compact_cross_rel_v1,compact_fractal_v1,compact_hybrid_v1,stacked_hybrid_v1,full_v2_default.",
+    )
+    parser.add_argument(
+        "--vote-rule",
+        choices=VOTE_RULE_CHOICES,
+        default="auto",
+        help="Neighbor voting rule. Auto keeps legacy signed-sum in legacy mode and switches to true class voting in recovery mode.",
+    )
+    parser.add_argument(
+        "--use-idx-stack",
+        action="store_true",
+        help="Enable leakage-safe auxiliary idx_label stacking for recovery bundles.",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    model_families = (
+        tuple(part.strip() for part in str(args.model_families).split(",") if part.strip())
+        if args.model_families
+        else None
+    )
+    feature_bundles = (
+        tuple(part.strip() for part in str(args.feature_bundles).split(",") if part.strip())
+        if args.feature_bundles
+        else None
+    )
     result = train_lorentzian_suite_v2(
         dataset_root=Path(args.dataset_root),
         output_root=Path(args.output_root),
@@ -133,6 +172,11 @@ def main(argv: list[str] | None = None) -> int:
         include_baselines=args.with_baselines,
         include_ablations=args.with_ablations,
         experiment_stage=args.experiment_stage,
+        pipeline_mode=args.pipeline_mode,
+        model_families=model_families,
+        feature_bundles=feature_bundles,
+        vote_rule=args.vote_rule,
+        use_idx_stack=args.use_idx_stack,
     )
     run_root = result["run_root"]
     metrics = result["metrics"]
