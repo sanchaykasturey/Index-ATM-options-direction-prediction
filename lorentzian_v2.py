@@ -16,6 +16,7 @@ from feature_dataset import (
     FEATURES_FILENAME,
     LABEL_THRESHOLDS_FILENAME,
     VERIFICATION_REPORT_FILENAME,
+    _get_default_model_feature_columns as _get_v1_default_model_feature_columns,
 )
 from feature_dataset_v2 import (
     CANONICAL_FEATURE_V2_DATASET_ROOT,
@@ -160,8 +161,10 @@ GROUP_WEIGHT_PROFILES: dict[str, dict[str, float]] = {
 
 def _load_v1_default_feature_columns() -> list[str]:
     manifest_path = CANONICAL_FEATURE_V2_DATASET_ROOT.parent / "atm-options-state-features-v1" / FEATURE_MANIFEST_FILENAME
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    return list(manifest["default_model_feature_columns"])
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return list(manifest["default_model_feature_columns"])
+    return list(_get_v1_default_model_feature_columns())
 
 
 def _feature_family_name(column: str) -> str:
