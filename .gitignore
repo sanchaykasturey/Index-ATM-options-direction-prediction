@@ -211,6 +211,12 @@ ENV/
 env.bak/
 venv.bak/
 
+# Local credential files
+api_credentials.*
+credentials.local.*
+*.secrets
+*.secret
+
 # Spyder project settings
 .spyderproject
 .spyproject
