@@ -25,6 +25,7 @@ from feature_dataset_v2 import (
     SPLIT_EXPORTS_DIRNAME,
     _mean_autocorr_raw,
     _prune_correlated_default_features,
+    _rolling_generalized_hurst_full_window,
     _rolling_high_change_run_length,
     _rolling_high_change_share_full_window,
     _rolling_mean_autocorr_full_window,
@@ -115,6 +116,60 @@ def _write_indicator_day(
 
 
 class FeatureDatasetV2Tests(unittest.TestCase):
+    def test_contract_aware_fractals_follow_the_selected_contract_history(self) -> None:
+        trade_date = date(2024, 3, 26)
+        minutes = _make_synthetic_minutes(trade_date, n=60)
+        minute_index = np.arange(60, dtype=np.int64)
+        first_contract = 100.0 + np.cumsum(0.4 + 0.03 * np.sin(minute_index))
+        second_contract = 250.0 + np.cumsum(0.6 + 0.05 * np.cos(minute_index))
+        strikes = np.where(minute_index < 30, 22000, 22050)
+        selected_close = np.where(minute_index < 30, first_contract, second_contract)
+
+        def selected_previous() -> np.ndarray:
+            result = np.full(60, np.nan, dtype=np.float64)
+            for index in range(1, 60):
+                result[index] = (
+                    first_contract[index - 1]
+                    if strikes[index] == 22000
+                    else second_contract[index - 1]
+                )
+            return result
+
+        frame = make_synthetic_frame(days=1, rows_per_day=60)
+        frame["DateTime"] = minutes
+        frame["trade_date"] = trade_date.isoformat()
+        frame["minute_index"] = minute_index
+        frame["idx_Close"] = 22000.0 + minute_index
+        frame["call_Close"] = selected_close
+        frame["put_Close"] = selected_close * 0.7
+        frame["call_Strike"] = strikes
+        frame["put_Strike"] = strikes
+        frame["call_same_contract_prev_close"] = selected_previous()
+        frame["put_same_contract_prev_close"] = selected_previous() * 0.7
+        history_frames: list[pd.DataFrame] = []
+        for side, multiplier in (("call", 1.0), ("put", 0.7)):
+            for strike, close in ((22000, first_contract), (22050, second_contract)):
+                history_frames.append(
+                    pd.DataFrame(
+                        {
+                            "trade_date": trade_date.isoformat(),
+                            "DateTime": minutes,
+                            "side": side,
+                            "Strike": strike,
+                            "Close": close * multiplier,
+                        }
+                    )
+                )
+        history = pd.concat(history_frames, ignore_index=True)
+
+        frame = compute_local_state_features(frame)
+        frame = compute_cross_relation_features(frame)
+        result = compute_market_texture_features_v2(frame, contract_history=history)
+        expected, _ = _rolling_generalized_hurst_full_window(np.log(second_contract), q=2)
+        stitched, _ = _rolling_generalized_hurst_full_window(np.log(selected_close), q=2)
+        self.assertAlmostEqual(result.loc[59, "call_hurst_q2_1m_30"], expected[59])
+        self.assertGreater(abs(result.loc[59, "call_hurst_q2_1m_30"] - stitched[59]), 1e-6)
+
     def test_v2_new_feature_formulas_exist(self) -> None:
         df = make_synthetic_frame(days=1, rows_per_day=80)
         df = compute_local_state_features(df)

@@ -17,6 +17,7 @@ from nifty_atm_pipeline import (
 )
 
 CANONICAL_FEATURE_DATASET_ROOT = Path("data") / "processed" / "atm-options-state-features-v1"
+CANONICAL_CONTRACT_BAR_ROOT = Path("data") / "raw" / "atm-options-contract-bars-v1"
 FEATURES_FILENAME = "features.csv"
 FEATURE_MANIFEST_FILENAME = "_feature_manifest.json"
 BUILD_SUMMARY_FILENAME = "_feature_build_summary.csv"
@@ -154,6 +155,136 @@ def load_merged_chronological_frame(input_root: Path) -> pd.DataFrame:
 
     df = pd.concat(all_day_frames, ignore_index=True)
     return df
+
+
+def attach_contract_aware_option_data(
+    df: pd.DataFrame,
+    *,
+    input_root: Path,
+    contract_bar_root: Path,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Attach exact same-contract neighbours and return full intraday contract histories.
+
+    The ATM files intentionally contain a rolling strike selection. Their adjacent
+    rows cannot be used as option returns when the selected strike changes, so this
+    function resolves each row against the underlying per-contract bar file.
+    """
+    required_columns = {
+        "DateTime",
+        "trade_date",
+        "minute_index",
+        "call_Close",
+        "call_Strike",
+        "put_Close",
+        "put_Strike",
+    }
+    missing_columns = sorted(required_columns - set(df.columns))
+    if missing_columns:
+        raise ValueError(f"Missing contract-aware input columns: {missing_columns}")
+
+    result = df.copy()
+    history_frames: list[pd.DataFrame] = []
+    for day_dir in iter_trade_date_dirs(input_root):
+        trade_date = day_dir.name
+        day_positions = np.flatnonzero(result["trade_date"].eq(trade_date).to_numpy())
+        if len(day_positions) == 0:
+            raise ValueError(f"No merged rows found for trade date {trade_date}")
+
+        day_frame = result.iloc[day_positions]
+        day_times = pd.to_datetime(day_frame["DateTime"], format="%Y-%m-%d %H:%M", errors="raise")
+        if not day_times.is_monotonic_increasing or day_times.duplicated().any():
+            raise ValueError(f"{trade_date}: DateTime values must be unique and chronological")
+
+        manifest_path = contract_bar_root / trade_date / "switch_manifest.json"
+        if not manifest_path.exists():
+            raise FileNotFoundError(f"Missing contract switch manifest: {manifest_path}")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        expiry = str(manifest.get("expiry", ""))
+        if not expiry:
+            raise ValueError(f"{manifest_path}: missing expiry")
+
+        current_times = day_times.dt.strftime("%Y-%m-%d %H:%M")
+        previous_times = (day_times - pd.Timedelta(minutes=1)).dt.strftime("%Y-%m-%d %H:%M")
+        next_times = (day_times + pd.Timedelta(minutes=1)).dt.strftime("%Y-%m-%d %H:%M")
+
+        for side in ("call", "put"):
+            strike_column = f"{side}_Strike"
+            close_column = f"{side}_Close"
+            previous_column = f"{side}_same_contract_prev_close"
+            next_column = f"{side}_same_contract_next_close"
+            expiry_column = f"{side}_contract_expiry"
+
+            strikes = pd.to_numeric(day_frame[strike_column], errors="raise").astype("int64")
+            chosen_close = pd.to_numeric(day_frame[close_column], errors="raise").to_numpy(dtype=np.float64)
+            previous_close = np.full(len(day_positions), np.nan, dtype=np.float64)
+            next_close = np.full(len(day_positions), np.nan, dtype=np.float64)
+
+            for strike in sorted(strikes.unique()):
+                contract_path = contract_bar_root / trade_date / side / expiry / f"{int(strike)}.csv"
+                if not contract_path.exists():
+                    raise FileNotFoundError(f"Missing contract bar file: {contract_path}")
+
+                source = pd.read_csv(contract_path, usecols=["DateTime", "Close"], dtype={"DateTime": "string"})
+                source["DateTime"] = source["DateTime"].astype(str)
+                source["Close"] = pd.to_numeric(source["Close"], errors="coerce")
+                if source["DateTime"].duplicated().any():
+                    raise ValueError(f"{contract_path}: duplicate DateTime values")
+                if source["Close"].isna().any():
+                    raise ValueError(f"{contract_path}: non-numeric Close values")
+                source = source.sort_values("DateTime").reset_index(drop=True)
+                source_close = source.set_index("DateTime")["Close"]
+
+                selected_mask = strikes.eq(strike).to_numpy()
+                selected_times = current_times.loc[selected_mask]
+                source_current = source_close.reindex(selected_times).to_numpy(dtype=np.float64)
+                if not np.isfinite(source_current).all():
+                    raise ValueError(f"{contract_path}: missing selected current-minute bars")
+                if not np.isclose(
+                    source_current,
+                    chosen_close[selected_mask],
+                    rtol=0.0,
+                    atol=1e-8,
+                ).all():
+                    raise ValueError(f"{contract_path}: selected Close does not match ATM input")
+
+                previous_close[selected_mask] = source_close.reindex(
+                    previous_times.loc[selected_mask]
+                ).to_numpy(dtype=np.float64)
+                next_close[selected_mask] = source_close.reindex(
+                    next_times.loc[selected_mask]
+                ).to_numpy(dtype=np.float64)
+
+                # Preserve missing non-selected minutes as gaps rather than allowing
+                # a later rolling calculation to treat them as adjacent observations.
+                history = pd.DataFrame(
+                    {
+                        "DateTime": current_times.to_numpy(),
+                        "Close": source_close.reindex(current_times).to_numpy(dtype=np.float64),
+                    }
+                )
+                history["trade_date"] = trade_date
+                history["side"] = side
+                history["Strike"] = int(strike)
+                history_frames.append(history[["trade_date", "DateTime", "side", "Strike", "Close"]])
+
+            if len(day_positions) > 1:
+                if not np.isfinite(previous_close[1:]).all():
+                    raise ValueError(f"{trade_date} {side}: missing same-contract prior-minute bars")
+                if not np.isfinite(next_close[:-1]).all():
+                    raise ValueError(f"{trade_date} {side}: missing same-contract next-minute bars")
+            previous_close[0] = np.nan
+            next_close[-1] = np.nan
+            result.loc[day_positions, previous_column] = previous_close
+            result.loc[day_positions, next_column] = next_close
+            result.loc[day_positions, expiry_column] = expiry
+
+    contract_history = pd.concat(history_frames, ignore_index=True)
+    if contract_history.duplicated(["trade_date", "DateTime", "side", "Strike"]).any():
+        raise ValueError("Contract history contains duplicate trade_date/DateTime/side/Strike rows")
+    contract_history = contract_history.sort_values(
+        ["trade_date", "side", "Strike", "DateTime"]
+    ).reset_index(drop=True)
+    return result, contract_history
 
 
 # ---------------------------------------------------------------------------
@@ -316,7 +447,11 @@ def _grouped_opposite_sign_share(
 def compute_market_texture_features(df: pd.DataFrame) -> pd.DataFrame:
     for s in INSTRUMENTS:
         # Returns – reset per day
-        prev_close = df.groupby("trade_date")[f"{s}_Close"].shift(1)
+        previous_contract_column = f"{s}_same_contract_prev_close"
+        if s in {"call", "put"} and previous_contract_column in df.columns:
+            prev_close = df[previous_contract_column]
+        else:
+            prev_close = df.groupby("trade_date")[f"{s}_Close"].shift(1)
         logret = np.log(df[f"{s}_Close"] / prev_close.replace(0, np.nan))
         df[f"{s}_logret_1"] = logret.fillna(0.0)
         df[f"{s}_absret_1"] = df[f"{s}_logret_1"].abs()
@@ -479,9 +614,12 @@ def assign_splits(df: pd.DataFrame) -> pd.DataFrame:
 
 def compute_labels(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     for s in ("call", "put"):
-        df[f"{s}_next_ret"] = (
-            df.groupby("trade_date")[f"{s}_Close"].shift(-1) / df[f"{s}_Close"] - 1.0
-        )
+        next_contract_column = f"{s}_same_contract_next_close"
+        if next_contract_column in df.columns:
+            next_close = df[next_contract_column]
+        else:
+            next_close = df.groupby("trade_date")[f"{s}_Close"].shift(-1)
+        df[f"{s}_next_ret"] = next_close / df[f"{s}_Close"] - 1.0
 
     train_mask = df["split"] == "train"
     tau_call = float(
@@ -721,9 +859,18 @@ def write_verification_report(output_root: Path, report: dict) -> None:
 def build_feature_dataset(
     input_root: Path,
     output_root: Path,
+    *,
+    contract_bar_root: Path | None = None,
 ) -> dict:
     print("[build] loading merged chronological frame...")
     df = load_merged_chronological_frame(input_root)
+    if contract_bar_root is not None:
+        print("[build] attaching same-contract option bars...")
+        df, _contract_history = attach_contract_aware_option_data(
+            df,
+            input_root=input_root,
+            contract_bar_root=contract_bar_root,
+        )
 
     print("[build] computing local state features...")
     df = compute_local_state_features(df)
@@ -775,6 +922,7 @@ def build_feature_dataset(
         "default_model_feature_columns": len(manifest["default_model_feature_columns"]),
         "tau_call": thresholds["tau_call"],
         "tau_put": thresholds["tau_put"],
+        "contract_aware": contract_bar_root is not None,
         "verification_issues": verification_report["summary"]["issues_count"],
     }
 

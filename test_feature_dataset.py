@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import shutil
+import tempfile
 import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -18,6 +19,7 @@ from feature_dataset import (
     _get_all_engineered_numeric_cols,
     _get_default_model_feature_columns,
     _grouped_opposite_sign_share,
+    attach_contract_aware_option_data,
     assign_splits,
     build_feature_dataset,
     build_feature_manifest,
@@ -102,6 +104,67 @@ def make_synthetic_frame(
 
 
 class FeatureDatasetTests(unittest.TestCase):
+
+    def test_contract_aware_returns_and_labels_ignore_atm_strike_switches(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            input_root = root / "indicators"
+            contract_root = root / "contracts"
+            trade_date = "2024-03-26"
+            times = [
+                "2024-03-26 09:30",
+                "2024-03-26 09:31",
+                "2024-03-26 09:32",
+            ]
+            day_dir = input_root / trade_date
+            day_dir.mkdir(parents=True)
+            pd.DataFrame({"DateTime": times, "Close": [22000.0, 22001.0, 22002.0]}).to_csv(
+                day_dir / "NIFTY.csv",
+                index=False,
+            )
+            for side, closes in (("CALL", [10.0, 5.0, 6.0]), ("PUT", [20.0, 10.0, 11.0])):
+                pd.DataFrame(
+                    {
+                        "DateTime": times,
+                        "Close": closes,
+                        "Strike": [100, 200, 200],
+                    }
+                ).to_csv(day_dir / f"ATM_{side}.csv", index=False)
+
+            manifest_dir = contract_root / trade_date
+            manifest_dir.mkdir(parents=True)
+            (manifest_dir / "switch_manifest.json").write_text(
+                json.dumps({"expiry": "2024-03-28"}),
+                encoding="utf-8",
+            )
+            source_prices = {
+                "call": {100: [10.0, 11.0, 12.0], 200: [4.0, 5.0, 6.0]},
+                "put": {100: [20.0, 21.0, 22.0], 200: [9.0, 10.0, 11.0]},
+            }
+            for side, by_strike in source_prices.items():
+                for strike, closes in by_strike.items():
+                    path = manifest_dir / side / "2024-03-28" / f"{strike}.csv"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    pd.DataFrame({"DateTime": times, "Close": closes}).to_csv(path, index=False)
+
+            frame = load_merged_chronological_frame(input_root)
+            frame, history = attach_contract_aware_option_data(
+                frame,
+                input_root=input_root,
+                contract_bar_root=contract_root,
+            )
+            self.assertEqual(len(history.index), 12)
+            self.assertAlmostEqual(frame.loc[0, "call_same_contract_next_close"], 11.0)
+            self.assertAlmostEqual(frame.loc[1, "call_same_contract_prev_close"], 4.0)
+
+            frame = compute_market_texture_features(frame)
+            self.assertAlmostEqual(frame.loc[1, "call_logret_1"], math.log(5.0 / 4.0))
+
+            frame["split"] = "train"
+            frame, _ = compute_labels(frame)
+            self.assertAlmostEqual(frame.loc[0, "call_next_ret"], 0.1)
+            self.assertAlmostEqual(frame.loc[0, "put_next_ret"], 0.05)
+            self.assertNotAlmostEqual(frame.loc[0, "call_next_ret"], 5.0 / 10.0 - 1.0)
 
     def test_local_state_bb9_pos_formula(self) -> None:
         df = make_synthetic_frame(days=1, rows_per_day=20)

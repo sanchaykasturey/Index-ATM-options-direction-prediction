@@ -34,6 +34,7 @@ from feature_dataset import (
     _run_length_from_mask,
     _split_for_date,
     _top3_share_raw,
+    attach_contract_aware_option_data,
     assign_splits,
     compute_calendar_expiry_features,
     compute_causal_zscore,
@@ -52,6 +53,9 @@ from nifty_atm_pipeline import EXPECTED_MINUTES_PER_DAY
 
 CANONICAL_FEATURE_V2_DATASET_ROOT = (
     Path("data") / "processed" / "atm-options-state-features-v2-fractal"
+)
+CANONICAL_FEATURE_V3_CONTRACT_AWARE_DATASET_ROOT = (
+    Path("data") / "processed" / "atm-options-state-features-v3-contract-aware"
 )
 REGIME_THRESHOLDS_FILENAME = "_v2_regime_thresholds.json"
 SPLIT_EXPORTS_DIRNAME = "split_exports"
@@ -568,6 +572,113 @@ def _rolling_dfa_alpha_full_window(values: np.ndarray) -> tuple[np.ndarray, np.n
     return result, quality
 
 
+_CONTRACT_FRACTAL_SUFFIXES = (
+    "hurst_q1_1m_30",
+    "hurst_q2_1m_30",
+    "hurst_q3_1m_30",
+    "hurst_q1_1m_60_r2",
+    "hurst_q2_1m_60_r2",
+    "hurst_q3_1m_60_r2",
+    "delta_h_q1_q2_1m_30",
+    "delta_h_q1_q3_1m_30",
+    "dfa_alpha_1m_30",
+    "dfa_alpha_1m_60_r2",
+    "mfdfa_width_1m_30",
+)
+
+
+def _build_contract_fractal_lookup(contract_history: pd.DataFrame) -> pd.DataFrame:
+    required_columns = {"trade_date", "DateTime", "side", "Strike", "Close"}
+    missing_columns = sorted(required_columns - set(contract_history.columns))
+    if missing_columns:
+        raise ValueError(f"Missing contract-history columns: {missing_columns}")
+
+    lookup_frames: list[pd.DataFrame] = []
+    for (trade_date, side, strike), group in contract_history.groupby(
+        ["trade_date", "side", "Strike"],
+        sort=False,
+    ):
+        group = group.sort_values("DateTime").reset_index(drop=True)
+        if group["DateTime"].duplicated().any():
+            raise ValueError(f"Duplicate contract-history timestamps for {trade_date} {side} {strike}")
+
+        close = pd.to_numeric(group["Close"], errors="coerce").to_numpy(dtype=np.float64)
+        log_price = np.log(np.clip(close, a_min=EPS, a_max=None))
+        logret = np.full(close.shape, np.nan, dtype=np.float64)
+        if logret.size:
+            logret[0] = 0.0
+        if logret.size > 1:
+            valid_pairs = (
+                np.isfinite(close[1:])
+                & np.isfinite(close[:-1])
+                & (close[1:] > 0.0)
+                & (close[:-1] > 0.0)
+            )
+            logret[1:][valid_pairs] = np.log(close[1:][valid_pairs] / close[:-1][valid_pairs])
+
+        hurst_q1_raw, hurst_q1_quality = _rolling_generalized_hurst_full_window(log_price, q=1)
+        hurst_q2_raw, hurst_q2_quality = _rolling_generalized_hurst_full_window(log_price, q=2)
+        hurst_q3_raw, hurst_q3_quality = _rolling_generalized_hurst_full_window(log_price, q=3)
+        hurst_q1 = _zero_before_first_valid(hurst_q1_raw, _FRACTAL_FIRST_VALID_INDEX)
+        hurst_q2 = _zero_before_first_valid(hurst_q2_raw, _FRACTAL_FIRST_VALID_INDEX)
+        hurst_q3 = _zero_before_first_valid(hurst_q3_raw, _FRACTAL_FIRST_VALID_INDEX)
+        dfa_alpha_raw, dfa_alpha_quality = _rolling_dfa_alpha_full_window(logret)
+        dfa_alpha = _zero_before_first_valid(dfa_alpha_raw, _FRACTAL_FIRST_VALID_INDEX)
+
+        lookup_frames.append(
+            pd.DataFrame(
+                {
+                    "trade_date": trade_date,
+                    "DateTime": group["DateTime"].astype(str),
+                    "side": side,
+                    "Strike": int(strike),
+                    "hurst_q1_1m_30": hurst_q1,
+                    "hurst_q2_1m_30": hurst_q2,
+                    "hurst_q3_1m_30": hurst_q3,
+                    "hurst_q1_1m_60_r2": _zero_before_first_valid(hurst_q1_quality, _FRACTAL_FIRST_VALID_INDEX),
+                    "hurst_q2_1m_60_r2": _zero_before_first_valid(hurst_q2_quality, _FRACTAL_FIRST_VALID_INDEX),
+                    "hurst_q3_1m_60_r2": _zero_before_first_valid(hurst_q3_quality, _FRACTAL_FIRST_VALID_INDEX),
+                    "delta_h_q1_q2_1m_30": hurst_q1 - hurst_q2,
+                    "delta_h_q1_q3_1m_30": hurst_q1 - hurst_q3,
+                    "dfa_alpha_1m_30": dfa_alpha,
+                    "dfa_alpha_1m_60_r2": _zero_before_first_valid(dfa_alpha_quality, _FRACTAL_FIRST_VALID_INDEX),
+                    "mfdfa_width_1m_30": np.maximum.reduce([hurst_q1, hurst_q2, hurst_q3])
+                    - np.minimum.reduce([hurst_q1, hurst_q2, hurst_q3]),
+                }
+            )
+        )
+
+    return pd.concat(lookup_frames, ignore_index=True)
+
+
+def _apply_contract_aware_option_fractals(
+    df: pd.DataFrame,
+    contract_history: pd.DataFrame,
+) -> pd.DataFrame:
+    lookup = _build_contract_fractal_lookup(contract_history)
+    result = df.copy()
+    for side in ("call", "put"):
+        columns = [f"{side}_{suffix}" for suffix in _CONTRACT_FRACTAL_SUFFIXES]
+        result = result.drop(columns=[column for column in columns if column in result.columns])
+        side_lookup = lookup.loc[lookup["side"].eq(side)].drop(columns="side").copy()
+        side_lookup = side_lookup.rename(
+            columns={
+                "Strike": f"{side}_Strike",
+                **{suffix: f"{side}_{suffix}" for suffix in _CONTRACT_FRACTAL_SUFFIXES},
+            }
+        )
+        result = result.merge(
+            side_lookup,
+            on=["trade_date", "DateTime", f"{side}_Strike"],
+            how="left",
+            validate="many_to_one",
+            sort=False,
+        )
+        if result[columns].isna().any().any():
+            raise ValueError(f"Missing contract-aware fractal values for {side}")
+    return result
+
+
 def _compute_regime_thresholds(train_frame: pd.DataFrame) -> dict[str, Any]:
     if "minute_index" in train_frame.columns:
         train_frame = train_frame.loc[
@@ -621,7 +732,11 @@ def thresholds_signal_names(thresholds: dict[str, Any]) -> list[str]:
     return sorted(str(name) for name in thresholds.get("signals", {}).keys())
 
 
-def compute_market_texture_features_v2(df: pd.DataFrame) -> pd.DataFrame:
+def compute_market_texture_features_v2(
+    df: pd.DataFrame,
+    *,
+    contract_history: pd.DataFrame | None = None,
+) -> pd.DataFrame:
     df = compute_market_texture_features_v1(df)
     day_groups = list(df.groupby("trade_date", sort=False))
     new_columns: dict[str, np.ndarray] = {}
@@ -843,6 +958,9 @@ def compute_market_texture_features_v2(df: pd.DataFrame) -> pd.DataFrame:
     for name, values in new_columns.items():
         df[name] = values
 
+    if contract_history is not None:
+        df = _apply_contract_aware_option_fractals(df, contract_history)
+
     df["call_minus_idx_rv_scale_slope"] = (
         df["call_rv_scale_slope_3_8_24"] - df["idx_rv_scale_slope_3_8_24"]
     )
@@ -954,9 +1072,12 @@ def compute_labels_v2(df: pd.DataFrame, *, label_mode: str = "fixed") -> tuple[p
     if label_mode not in LABEL_MODES:
         raise ValueError(f"label_mode must be one of {LABEL_MODES}")
     for instrument in ("idx", "call", "put"):
-        df[f"{instrument}_next_ret"] = (
-            df.groupby("trade_date")[f"{instrument}_Close"].shift(-1) / df[f"{instrument}_Close"] - 1.0
-        )
+        next_contract_column = f"{instrument}_same_contract_next_close"
+        if instrument in {"call", "put"} and next_contract_column in df.columns:
+            next_close = df[next_contract_column]
+        else:
+            next_close = df.groupby("trade_date")[f"{instrument}_Close"].shift(-1)
+        df[f"{instrument}_next_ret"] = next_close / df[f"{instrument}_Close"] - 1.0
 
     train_mask = df["split"] == "train"
     base_thresholds = {
@@ -1321,9 +1442,21 @@ def _prune_correlated_default_features(
     df: pd.DataFrame,
     default_columns: list[str],
 ) -> tuple[list[str], dict[str, Any]]:
-    train = df.loc[df["split"] == "train", default_columns].apply(pd.to_numeric, errors="coerce")
-    train = train.replace([np.inf, -np.inf], np.nan).fillna(0.0)
-    corr = train.corr().abs()
+    # Convert once to a dense numeric matrix.  On the full contract-aware
+    # frame, Pandas' block-wise replace/corr path can fail after CSV writing.
+    train_values = df.loc[df["split"] == "train", default_columns].to_numpy(
+        dtype=np.float64,
+        copy=True,
+        na_value=np.nan,
+    )
+    np.nan_to_num(train_values, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    if len(train_values) < 2:
+        corr = np.zeros((len(default_columns), len(default_columns)), dtype=float)
+    else:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            corr = np.abs(np.corrcoef(train_values, rowvar=False))
+        corr[~np.isfinite(corr)] = 0.0
+    column_positions = {column: position for position, column in enumerate(default_columns)}
     v1_default_columns = set(_load_v1_default_feature_columns_for_v2())
     ordered_columns = sorted(
         default_columns,
@@ -1339,7 +1472,7 @@ def _prune_correlated_default_features(
         if column in dropped_set:
             continue
         for kept_column in kept:
-            value = float(corr.loc[column, kept_column]) if column in corr.index and kept_column in corr.columns else 0.0
+            value = float(corr[column_positions[column], column_positions[kept_column]])
             if np.isfinite(value) and value >= _CORRELATION_PRUNE_THRESHOLD:
                 dropped_set.add(column)
                 dropped.append(
@@ -1377,6 +1510,7 @@ def build_feature_manifest_v2(
     clipping_metadata: dict[str, Any] | None = None,
     pruning_metadata: dict[str, Any] | None = None,
     label_mode: str = "fixed",
+    contract_aware: bool = False,
 ) -> dict[str, Any]:
     market_texture = _get_v2_market_texture_feature_names()
     regime_features = _get_v2_regime_feature_names()
@@ -1396,6 +1530,11 @@ def build_feature_manifest_v2(
     }
 
     return {
+        "dataset_semantics": {
+            "option_contract_handling": (
+                "same_contract" if contract_aware else "rolling_atm"
+            ),
+        },
         "feature_groups": {
             "local_state_features": sorted(_get_local_state_feature_names()),
             "cross_relation_features": sorted(_get_cross_relation_feature_names()),
@@ -1480,9 +1619,18 @@ def build_feature_dataset_v2(
     *,
     expected_day_count: int = 488,
     label_mode: str = "fixed",
+    contract_bar_root: Path | None = None,
 ) -> dict[str, Any]:
     print("[build-v2] loading merged chronological frame...")
     df = load_merged_chronological_frame(input_root)
+    contract_history: pd.DataFrame | None = None
+    if contract_bar_root is not None:
+        print("[build-v2] attaching same-contract option bars...")
+        df, contract_history = attach_contract_aware_option_data(
+            df,
+            input_root=input_root,
+            contract_bar_root=contract_bar_root,
+        )
     df = df.sort_values(["trade_date", "minute_index"], kind="stable").reset_index(drop=True)
 
     print("[build-v2] computing local state features...")
@@ -1492,7 +1640,7 @@ def build_feature_dataset_v2(
     df = compute_cross_relation_features(df)
 
     print("[build-v2] computing V2 market texture and fractal features...")
-    df = compute_market_texture_features_v2(df)
+    df = compute_market_texture_features_v2(df, contract_history=contract_history)
 
     print("[build-v2] computing calendar and expiry features...")
     df = compute_calendar_expiry_features(df)
@@ -1520,6 +1668,7 @@ def build_feature_dataset_v2(
         df,
         clipping_metadata=clipping_metadata,
         label_mode=label_mode,
+        contract_aware=contract_bar_root is not None,
     )
     write_manifest(output_root, manifest)
     write_label_thresholds(output_root, thresholds)
@@ -1538,7 +1687,10 @@ def build_feature_dataset_v2(
         expected_day_count=expected_day_count,
     )
     if verification_report["issues"]:
-        raise RuntimeError(f"V2 feature dataset verification failed: {verification_report['summary']}")
+        raise RuntimeError(
+            f"V2 feature dataset verification failed: {verification_report['summary']}; "
+            f"issues={verification_report['issues']}"
+        )
 
     summary = {
         "days": int(df["trade_date"].nunique()),
@@ -1557,6 +1709,7 @@ def build_feature_dataset_v2(
         "tau_call": float(thresholds["tau_call"]),
         "tau_put": float(thresholds["tau_put"]),
         "label_mode": label_mode,
+        "contract_aware": contract_bar_root is not None,
         "verification_issues": int(verification_report["summary"]["issues_count"]),
     }
     print(
