@@ -9,7 +9,11 @@ import numpy as np
 import pandas as pd
 
 from feature_dataset import FEATURE_MANIFEST_FILENAME, LABEL_THRESHOLDS_FILENAME, VERIFICATION_REPORT_FILENAME
-from feature_dataset_v2 import CANONICAL_FEATURE_V2_DATASET_ROOT, REGIME_THRESHOLDS_FILENAME
+from feature_dataset_v2 import (
+    CANONICAL_FEATURE_V2_DATASET_ROOT,
+    CANONICAL_FEATURE_V3_CONTRACT_AWARE_DATASET_ROOT,
+    REGIME_THRESHOLDS_FILENAME,
+)
 from lorentzian_v1 import (
     CONFUSION_MATRIX_FILENAME,
     METRICS_FILENAME,
@@ -46,6 +50,7 @@ from lorentzian_v2 import (
     V2_TEST_ANALYSIS_FILENAME,
     V2_VS_V1_COMPARISON_FILENAME,
     _default_ablation_feature_set_names_v2,
+    _benchmark_comparison_scope,
     _regime_lambda_grid_for_stage,
     _resolve_experiment_stage_v2,
     build_feature_sets_v2,
@@ -56,6 +61,16 @@ from lorentzian_v2 import (
 
 
 class LorentzianV2UnitTests(unittest.TestCase):
+
+    def test_same_contract_dataset_disables_rolling_atm_benchmark_comparison(self) -> None:
+        manifest = json.loads(
+            (CANONICAL_FEATURE_V3_CONTRACT_AWARE_DATASET_ROOT / FEATURE_MANIFEST_FILENAME).read_text(
+                encoding="utf-8"
+            )
+        )
+        scope = _benchmark_comparison_scope(manifest)
+        self.assertFalse(scope["eligible"])
+        self.assertEqual(scope["option_contract_handling"], "same_contract")
 
     def test_group_weighted_distance_math(self) -> None:
         query = np.array([[0.0, 0.0, 0.0]], dtype=np.float32)

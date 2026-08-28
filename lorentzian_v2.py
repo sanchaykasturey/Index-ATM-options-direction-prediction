@@ -93,6 +93,21 @@ REGIME_FILTER_DIAGNOSTICS_FILENAME = "regime_filter_diagnostics.csv"
 FEATURE_ABLATION_SUMMARY_FILENAME = "feature_ablation_summary.csv"
 STATISTICAL_CHECKS_FILENAME = "statistical_checks.csv"
 V2_TEST_ANALYSIS_FILENAME = "V2_TEST_RESULTS_ANALYSIS.md"
+BENCHMARK_COMPARISON_COLUMNS = [
+    "target",
+    "metric_name",
+    "v1_value",
+    "v2_value",
+    "delta_v2_minus_v1",
+]
+STATISTICAL_CHECK_COLUMNS = [
+    "target",
+    "metric_name",
+    "days",
+    "mean_delta",
+    "bootstrap_ci_low",
+    "bootstrap_ci_high",
+]
 
 REGIME_BUCKET_COLUMNS = [
     f"{instrument}_{signal_name}_bucket"
@@ -1058,6 +1073,38 @@ def _lookup_metric(
     return float(rows.iloc[0]["metric_value"])
 
 
+def _benchmark_comparison_scope(manifest: dict[str, Any]) -> dict[str, Any]:
+    option_contract_handling = str(
+        manifest.get("dataset_semantics", {}).get(
+            "option_contract_handling",
+            "rolling_atm",
+        )
+    )
+    if option_contract_handling == "same_contract":
+        return {
+            "eligible": False,
+            "reason": (
+                "The current dataset uses same-contract option returns and labels, "
+                "whereas the V1 benchmark uses rolling-ATM option contracts. "
+                "Their target values are not comparable."
+            ),
+            "option_contract_handling": option_contract_handling,
+        }
+    return {
+        "eligible": True,
+        "reason": "The current dataset retains rolling-ATM option-contract semantics.",
+        "option_contract_handling": option_contract_handling,
+    }
+
+
+def _empty_benchmark_comparison_frame() -> pd.DataFrame:
+    return pd.DataFrame(columns=BENCHMARK_COMPARISON_COLUMNS)
+
+
+def _empty_statistical_checks_frame() -> pd.DataFrame:
+    return pd.DataFrame(columns=STATISTICAL_CHECK_COLUMNS)
+
+
 def _comparison_frame_vs_v1(
     *,
     benchmark_run_root: Path,
@@ -1193,7 +1240,26 @@ def _analysis_markdown_v2(
     selected_models: dict[str, Any],
     comparison_frame: pd.DataFrame,
     regime_filter_diagnostics: pd.DataFrame,
+    benchmark_comparison: dict[str, Any],
 ) -> str:
+    if not bool(benchmark_comparison.get("eligible", True)):
+        return "\n".join(
+            [
+                "# V3 Contract-Aware Held-Out Test Results",
+                "",
+                f"## Run `{run_id}`",
+                "",
+                "- Evaluation scope: frozen V3 same-contract held-out test split.",
+                f"- Cross-run comparison: **not performed**. {benchmark_comparison['reason']}",
+                f"- CALL selected config: `k={selected_models['call']['k']}`, `vote_threshold={selected_models['call']['vote_threshold']}`, `candidate_spacing={selected_models['call']['candidate_spacing']}`, `regime_lambda={selected_models['call']['regime_lambda']}`",
+                f"- PUT selected config: `k={selected_models['put']['k']}`, `vote_threshold={selected_models['put']['vote_threshold']}`, `candidate_spacing={selected_models['put']['candidate_spacing']}`, `regime_lambda={selected_models['put']['regime_lambda']}`",
+                "",
+                "See `metrics_test.csv`, `return_diagnostics.csv`, and "
+                "`segment_diagnostics.csv` for the complete V3 evaluation.",
+                "",
+            ]
+        )
+
     def comparison_value(target: str, metric_name: str, column: str) -> float:
         rows = comparison_frame.loc[
             (comparison_frame["target"] == target)
@@ -1512,7 +1578,10 @@ def verify_training_run_v2(run_root: Path) -> dict[str, Any]:
                     if required_key not in payload:
                         issues.append(f"{filename} missing expected key {required_key}")
 
-    if not comparison_frame.empty:
+    benchmark_comparison = (
+        run_config.get("benchmark_comparison", {}) if run_config is not None else {}
+    )
+    if bool(benchmark_comparison.get("eligible", True)) and not comparison_frame.empty:
         for target in ("call", "put", "aggregate_avg"):
             subset = comparison_frame.loc[
                 (comparison_frame["target"] == target)
@@ -3186,6 +3255,7 @@ def train_lorentzian_suite_v2(
     _train_log("loading feature dataset...", quiet)
     bundle = load_feature_dataset(dataset_root)
     frame = bundle.frame.copy()
+    benchmark_comparison = _benchmark_comparison_scope(bundle.manifest)
     _train_log(f"loaded {len(frame)} rows", quiet)
     if smoke:
         frame = _smoke_subset(frame, smoke_days_per_split)
@@ -3987,15 +4057,19 @@ def train_lorentzian_suite_v2(
         metrics_frame,
         selected_models=selected_models,
     )
-    comparison_frame = _comparison_frame_vs_v1(
-        benchmark_run_root=benchmark_run_root,
-        current_metrics_frame=metrics_frame,
-        current_predictions_frame=predictions_frame,
-    )
-    statistical_checks_frame = _day_level_statistical_checks(
-        benchmark_run_root=benchmark_run_root,
-        current_predictions_frame=predictions_frame,
-    )
+    if bool(benchmark_comparison["eligible"]):
+        comparison_frame = _comparison_frame_vs_v1(
+            benchmark_run_root=benchmark_run_root,
+            current_metrics_frame=metrics_frame,
+            current_predictions_frame=predictions_frame,
+        )
+        statistical_checks_frame = _day_level_statistical_checks(
+            benchmark_run_root=benchmark_run_root,
+            current_predictions_frame=predictions_frame,
+        )
+    else:
+        comparison_frame = _empty_benchmark_comparison_frame()
+        statistical_checks_frame = _empty_statistical_checks_frame()
 
     run_config = {
         "run_id": run_id,
@@ -4014,6 +4088,8 @@ def train_lorentzian_suite_v2(
         "include_ablations": include_ablations,
         "experiment_stage": _format_experiment_stage(resolved_experiment_stage),
         "label_mode": bundle.manifest.get("label_mode", "fixed"),
+        "dataset_semantics": bundle.manifest.get("dataset_semantics", {}),
+        "benchmark_comparison": benchmark_comparison,
         "pipeline_mode": "legacy",
         "vote_rule": "legacy_signed_sum",
         "tuning_feature_set": tuning_feature_set_name,
@@ -4064,6 +4140,7 @@ def train_lorentzian_suite_v2(
         selected_models=selected_models,
         comparison_frame=comparison_frame,
         regime_filter_diagnostics=regime_filter_diagnostics,
+        benchmark_comparison=benchmark_comparison,
     )
     (run_root / V2_TEST_ANALYSIS_FILENAME).write_text(analysis_markdown, encoding="utf-8")
     (run_root / RUN_SUMMARY_FILENAME).write_text(analysis_markdown, encoding="utf-8")
