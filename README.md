@@ -22,6 +22,14 @@ This project studies whether short-horizon option direction contains a repeatabl
 | Latest data semantics | V3 same-contract option returns and labels |
 | Execution scope | Research and paper evaluation only; no live order execution |
 
+## Capstone Paper
+
+**Cross-Instrument Relational Features for Next-Minute ATM Nifty Option Direction: An Empirical Re-Evaluation of Lorentzian kNN with Mandelbrotian Priors**
+
+[Read the MScFE capstone paper (PDF)](docs/Group-14066_MScFE_690_Capstone_Project_Final_Paper.pdf)
+
+The PDF includes its WorldQuant University reproduction notice and remains all rights reserved. It is not covered by any source-code license associated with this repository.
+
 ## Why This Project Is Interesting
 
 The central engineering lesson is that financial time series can be numerically tidy but economically mis-specified.
@@ -145,6 +153,7 @@ The bundle packager is [`package_v3_cloud_bundle.py`](package_v3_cloud_bundle.py
 | Training and evaluation | [`lorentzian_v1.py`](lorentzian_v1.py), [`lorentzian_v2.py`](lorentzian_v2.py), [`train_lorentzian_v1.py`](train_lorentzian_v1.py), [`train_lorentzian_v2.py`](train_lorentzian_v2.py), [`train_lorentzian_v3.py`](train_lorentzian_v3.py) |
 | Verification and regression tests | `verify_*.py`, `test_*.py` |
 | Cloud packaging | [`CLOUD_TRAINING_V3.md`](CLOUD_TRAINING_V3.md), [`package_v3_cloud_bundle.py`](package_v3_cloud_bundle.py), [`requirements-v3-cloud.txt`](requirements-v3-cloud.txt) |
+| Research paper | [`Group-14066_MScFE_690_Capstone_Project_Final_Paper.pdf`](docs/Group-14066_MScFE_690_Capstone_Project_Final_Paper.pdf) |
 
 ## Credentials and Safety
 
