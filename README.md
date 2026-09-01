@@ -1,158 +1,173 @@
 # Index ATM Options Direction Prediction
 
-This repository documents a comparative, chronology-safe study of next-minute trinary direction prediction for NIFTY ATM weekly options. The project begins with a Lorentzian kNN baseline, expands into a larger fractal/regime feature surface, repairs the expanded pipeline, and then evaluates a broader recovery search that ultimately selects a different final winner.
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![Machine Learning](https://img.shields.io/badge/Machine%20Learning-Time%20Series-0F766E)
+![Research](https://img.shields.io/badge/Status-Research%20Prototype-6B7280)
 
-The empirical progression is:
+> A chronology-safe research pipeline for predicting the next-minute direction of NIFTY weekly ATM CALL and PUT options with trinary classification, contract-aware feature engineering, Lorentzian kNN, and model-recovery experiments.
 
-- `V1`: Lorentzian kNN baseline on compact state and cross-relational features
-- `V2`: expanded fractal, roughness, and regime feature surface
-- `V2a`: repaired V2 pipeline with stabilized retrieval and pruned defaults
-- `V2b`: recovery benchmark using dynamic labels and multi-family model search
+This project studies whether short-horizon option direction contains a repeatable signal after controlling for time ordering, changing ATM strikes, feature redundancy, label definitions, and evaluation protocol. It evolved from a compact Lorentzian kNN baseline into a broader feature-research pipeline, a model-recovery benchmark, and finally a contract-aware dataset correction.
 
-The strongest reported final configuration in the archived outputs is `V2b = HGB + compact_cross_rel_v1 + combined_dynamic`.
+## At A Glance
 
-## Study Objective
+| Item | Details |
+| --- | --- |
+| Market | NIFTY index with weekly ATM CALL and PUT options |
+| Input frequency | 1-minute synchronized bars |
+| Forecast horizon | One minute ahead |
+| Prediction task | `-1` down, `0` neutral, `+1` up |
+| Modeling scope | CALL and PUT targets evaluated separately |
+| Archived study window | 488 trading days and 146,888 synchronized minute rows |
+| Validation design | Fixed chronological train, validation, and test periods |
+| Latest data semantics | V3 same-contract option returns and labels |
+| Execution scope | Research and paper evaluation only; no live order execution |
 
-The project predicts 1-minute-ahead trinary direction for ATM options:
+## Why This Project Is Interesting
 
-- `-1`: down
-- `0`: neutral
-- `+1`: up
+The central engineering lesson is that financial time series can be numerically tidy but economically mis-specified.
 
-Separate targets are modeled for:
+Earlier rolling-ATM files selected the nearest strike at every minute. When that strike changed, the next row could belong to a different option contract. Treating adjacent rows as a return therefore produced a valid-looking number with the wrong economic meaning for a held option position.
 
-- ATM CALL direction
-- ATM PUT direction
+V3 resolves the selected option by exact `side`, `expiry`, `strike`, and `timestamp` identity. Prior, current, and next prices are then sourced from the same contract. The full reconstruction used the existing per-contract sidecars and was verified across all 488 processed days without refetching the dataset.
 
-## Dataset and Engineering Method
+This makes the project more than a model leaderboard: it demonstrates data-semantic auditing, chronology-safe experimentation, and the discipline to withhold an invalid comparison when the target definition changes.
 
-### Source and scale
+## Research Highlights
 
-- Underlying market: NIFTY index plus synchronized ATM CALL and ATM PUT 1-minute bars
-- Trading days in the archived study window: `488`
-- Rows per trading day: `301` (see [`nifty_atm_pipeline.py`](nifty_atm_pipeline.py))
-- Total synchronized rows: `146,888`
+- Built a reproducible NIFTY ATM options feature pipeline from synchronized index and option bars.
+- Enforced chronological train/validation/test boundaries rather than random row splits.
+- Engineered local state, cross-relational, market-texture, volatility, fractal, roughness, regime, calendar, and z-score features.
+- Compared Lorentzian kNN, Manhattan kNN, HistGradientBoosting, logistic regression, persistence, and majority-class baselines.
+- Used feature pruning, ablations, rolling day-block validation, confusion matrices, segment diagnostics, return diagnostics, and bootstrap confidence intervals.
+- Added a full-dataset contract-identity audit and a same-contract V3 dataset builder.
+- Prepared a verified Linux/CUDA cloud workflow for Lightning AI, including dataset verification, smoke training, full evaluation, and archive checksums.
 
-### Fixed chronological split
+## Versioned Research Path
 
-The main split is fixed across the comparative versions:
+| Version | What changed | Selected approach | Role in the study |
+| --- | --- | --- | --- |
+| V1 | Compact state and cross-relational baseline | Lorentzian kNN | Establishes the initial benchmark |
+| V2 | Expanded fractal, roughness, volatility, and regime feature surface | Lorentzian kNN | Tests whether broader representation improves the baseline |
+| V2a | Repaired retrieval behavior, gated feature policy, and pruned defaults | Manhattan/Lorentzian kNN | Stabilizes the expanded pipeline |
+| V2b | Dynamic labels, compact cross-relational features, and model-family recovery search | HGB + `compact_cross_rel_v1` | Strongest directly comparable predictive benchmark |
+| V3 | Same-contract option returns, labels, and intraday contract histories | Contract-aware Lorentzian suite | Correctness milestone; not directly comparable with rolling-ATM V1/V2 targets |
 
-- Train: `2024-03-26` to `2025-08-13`
-- Validation: `2025-08-14` to `2025-12-02`
-- Test: `2025-12-03` to `2026-03-20`
+## Archived Results
 
-These boundaries are defined in [`feature_dataset.py`](feature_dataset.py).
+The following values are transcribed from the archived local evaluation outputs. The output archive is intentionally excluded from Git because it contains large, environment-specific datasets, models, and run artifacts.
 
-### Engineering pipeline
+### Native Run Metrics
 
-1. Collect and harmonize raw NIFTY and ATM option minute bars.
-2. Rebuild ATM indicator continuity so option state is aligned across contract rolls.
-3. Build feature datasets and run dataset verification checks.
-4. Write freeze reports with dataset metadata and integrity hashes for reproducibility review.
-5. Train candidate models and select winners on validation evidence.
-6. Benchmark on the saved test window, apply a fairness overlay, and run extended diagnostics.
+These are each run's saved labels and therefore are useful for understanding the individual experiments, but V2b uses `combined_dynamic` labels while V1, V2, and V2a use fixed thresholds.
 
-## Comparative Versions
+| Run | Selected model | Combined 3-class accuracy | Directional hit rate | Precision when predicting a move |
+| --- | --- | ---: | ---: | ---: |
+| V1 | Lorentzian kNN | 38.473% | 40.937% | 39.740% |
+| V2 | Lorentzian kNN | 38.110% | 40.148% | 39.434% |
+| V2a | Manhattan/Lorentzian kNN | 38.867% | 41.768% | 40.255% |
+| V2b | HGB + `compact_cross_rel_v1` | **42.459%** | **42.998%** | **43.378%** |
 
-| Version | Label mode | Default feature count | Selected model (CALL / PUT) | Main idea |
-| --- | --- | ---: | --- | --- |
-| V1 (`v1-full-l4`) | Fixed threshold | 217 | Lorentzian kNN / Lorentzian kNN | Compact state and cross-relational baseline |
-| V2 (`v2-full-l4-cloud`) | Fixed threshold | 316 | Lorentzian kNN / Lorentzian kNN | Larger fractal, roughness, and regime feature surface |
-| V2a (`v2a-full-l4-20260521-172503`) | Fixed threshold | 189 | kNN (Manhattan) / Lorentzian kNN | Repaired V2 pipeline with gated and pruned defaults |
-| V2b (`v2b-full-l4-20260522`) | Combined dynamic | 189 | HGB / HGB on `compact_cross_rel_v1` | Recovery search across model families and compact cross-relational bundle |
+### Common Fixed-Threshold Overlay
 
-The feature counts above come from the saved `freeze_report.json` artifacts in the local `output_results/` archive.
+To reduce the label-definition confound, all V1 through V2b predictions were re-scored against the same V1 fixed thresholds. V2b remained the leader with **44.342% common fixed 3-class accuracy** and a day-bootstrap 95% confidence interval of **43.284% to 45.415%**.
 
-## Reported Results
+The V2b `test_primary` artifact is explicitly documented as an exposed continuity benchmark rather than a pristine untouched final holdout. An additional five-fold rolling day-block validation on the official validation span reported **41.10% accuracy** and **40.97% macro-F1** across 43,800 rows for the selected V2b configuration.
 
-The tables below are transcribed from the archived local comparison outputs under `output_results/`. That directory is ignored by default because the saved artifacts are large and environment-specific, so a fresh clone may not include them.
+### How To Read V3
 
-### Exact 3-class accuracy
+V3 is deliberately not ranked in the table above. Its same-contract targets answer a different question from the rolling-ATM V1/V2 targets. Reporting a V3-versus-V2 accuracy win or loss would mix different economic targets and would not be a valid apples-to-apples comparison.
 
-| Run | CALL accuracy | PUT accuracy | Combined accuracy |
-| --- | ---: | ---: | ---: |
-| V1 (`v1-full-l4`) | 38.545% | 38.401% | 38.473% |
-| V2 (`v2-full-l4-cloud`) | 38.104% | 38.117% | 38.110% |
-| V2a (`v2a-full-l4-20260521-172503`) | 38.982% | 38.752% | 38.867% |
-| V2b (`v2b-full-l4-20260522`) | 42.176% | 42.743% | 42.459% |
+The V3 dataset audit covered 488 days and found zero verification issues, including complete same-contract current/prior/next coverage, complete required intraday histories, no duplicate timestamps, and no source-price mismatches. The V3 run and cloud instructions are retained for a separate same-contract evaluation protocol.
 
-### Directional quality under native labels
+## Dataset Semantics
 
-Definitions:
+For a selected strike K_t at time t, the contract-aware option return is based on that same contract at the next minute:
 
-- Directional hit rate: hit rate on actual non-neutral rows
-- Move precision: precision when the model predicts a non-neutral move
-
-| Run | Directional hit rate | Move precision | Predicted non-neutral rate |
-| --- | ---: | ---: | ---: |
-| V1 | 40.937% | 39.740% | 67.291% |
-| V2 | 40.148% | 39.434% | 66.505% |
-| V2a | 41.768% | 40.255% | 67.777% |
-| V2b | 42.998% | 43.378% | 65.187% |
-
-### Common fixed-threshold fairness overlay
-
-Because V2b uses `combined_dynamic` labels, cross-version fairness is also reported with all versions re-scored under the same V1 fixed-threshold target definition.
-
-| Run | Common fixed 3-class accuracy | Common fixed directional hit | Common fixed move precision |
-| --- | ---: | ---: | ---: |
-| V1 | 38.473% | 40.937% | 39.739% |
-| V2 | 38.110% | 40.144% | 39.430% |
-| V2a | 38.867% | 41.771% | 40.255% |
-| V2b | 44.342% | 43.952% | 44.061% |
-
-## Interpretation
-
-- V2 feature expansion alone did not improve benchmark accuracy over V1.
-- V2a repairs improved stability but only modestly changed headline benchmark accuracy.
-- The largest reported step-change appears in V2b, where dynamic labels, compact cross-relational features, and HistGradientBoosting outperform the earlier kNN-centered setups.
-
-## Important Evaluation Note
-
-The saved V2b run explicitly marks `test_primary` as an exposed continuity benchmark rather than a pristine untouched final holdout. In the archived local outputs, this appears as:
-
-- `evaluation_protocol = "test_primary_exposed_continuity_benchmark"` in `output_results/v2b-full-l4-20260522/run_config.json`
-- an accompanying continuity note in `output_results/v2b-full-l4-20260522/run_summary.md`
-
-To strengthen robustness beyond that exposed benchmark, the project also includes rolling day-block validation on the official validation span. The archived extended V2b recovery analysis reports combined rolling accuracy `0.4110` and macro-F1 `0.4097` for the selected dynamic compact HGB benchmark.
-
-## Repository Layout
-
-- [`nifty_atm_pipeline.py`](nifty_atm_pipeline.py): raw ATM and NIFTY ingestion, credential resolution, and collection helpers
-- [`rolling_atm_indicator_rebuild.py`](rolling_atm_indicator_rebuild.py): continuity-safe ATM indicator reconstruction
-- [`feature_dataset.py`](feature_dataset.py): V1 dataset construction and split logic
-- [`feature_dataset_v2.py`](feature_dataset_v2.py): V2, V2a, and V2b feature engineering pipeline
-- [`lorentzian_v1.py`](lorentzian_v1.py): V1 training, selection, and evaluation logic
-- [`lorentzian_v2.py`](lorentzian_v2.py): V2-family training, recovery search, and diagnostics
-- `verify_*.py` and `test_*.py`: verification and regression checks
-- `data/`: local raw and processed datasets
-- `output_results/`: local archived run outputs and comparison tables
-
-## Credentials and Public Release Safety
-
-This project is designed to use Breeze credentials at runtime rather than embedding them in source files.
-
-- Environment variable support is built around `BREEZE_API_KEY`, `BREEZE_API_SECRET`, and `BREEZE_SESSION_TOKEN`.
-- Command-line overrides are also supported in the data collection scripts.
-- Local credential files should remain untracked and should never contain live secrets in a public repository.
-
-If you use this repository publicly, keep credentials local and rotate any secret that was previously stored in a plaintext notes file.
-
-## Quick Start
-
-```powershell
-# 1) Create and activate a virtual environment
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-
-# 2) Install dependencies
-pip install -r requirements.txt
-
-# 3) Example verification commands
-python verify_feature_dataset.py --output-root data\processed\atm-options-state-features-v1
-python verify_feature_dataset_v2.py --output-root data\processed\atm-options-state-features-v2-fractal --expected-day-count 488
+```text
+return(t -> t+1) = price(K_t, t+1) / price(K_t, t) - 1
 ```
 
-## Reuse Note
+The pipeline also preserves the contract's intraday history for rolling feature calculations. It does not repair the rolling file by grouping only on trade date and strike, because a strike can disappear and later reappear; exact timestamp lookup is required.
 
-If you reuse this methodology or cite the project, state clearly whether your comparison uses the native run labels or the common fixed-threshold overlay used for cross-version fairness.
+## Chronological Evaluation
+
+The principal split is fixed across the archived V1 through V2b comparisons:
+
+| Split | Dates |
+| --- | --- |
+| Train | `2024-03-26` to `2025-08-13` |
+| Validation | `2025-08-14` to `2025-12-02` |
+| Test | `2025-12-03` to `2026-03-20` |
+
+The pipeline writes dataset manifests, freeze reports, verification reports, predictions, metrics, confusion matrices, segment diagnostics, and return diagnostics. These artifacts support reproducibility review without treating a single accuracy number as sufficient evidence.
+
+## Reproducibility
+
+The public repository contains source code and verification tooling. Raw market data, processed feature files, trained models, and large experiment outputs are excluded from version control.
+
+### Local Setup
+
+```bash
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\\Scripts\\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+If the corresponding local datasets are available, the verification entry points are:
+
+```bash
+python verify_feature_dataset.py --output-root data/processed/atm-options-state-features-v1
+python verify_feature_dataset_v2.py \
+  --output-root data/processed/atm-options-state-features-v2-fractal \
+  --expected-day-count 488
+python verify_feature_dataset_v3.py
+```
+
+### Linux and Lightning AI
+
+The V3 cloud workflow is documented in [`CLOUD_TRAINING_V3.md`](CLOUD_TRAINING_V3.md). It covers:
+
+1. Installing pinned CUDA 13 dependencies.
+2. Verifying the frozen V3 dataset before training.
+3. Running a bounded GPU smoke test.
+4. Running the full V3 evaluation.
+5. Verifying the resulting run and archive checksums.
+
+The bundle packager is [`package_v3_cloud_bundle.py`](package_v3_cloud_bundle.py), and the V3 training entry point is [`train_lorentzian_v3.py`](train_lorentzian_v3.py).
+
+## Repository Map
+
+| Area | Files |
+| --- | --- |
+| Data ingestion and continuity | [`nifty_atm_pipeline.py`](nifty_atm_pipeline.py), [`rolling_atm_indicator_rebuild.py`](rolling_atm_indicator_rebuild.py) |
+| Feature construction | [`feature_dataset.py`](feature_dataset.py), [`feature_dataset_v2.py`](feature_dataset_v2.py), [`build_contract_aware_feature_dataset.py`](build_contract_aware_feature_dataset.py) |
+| Training and evaluation | [`lorentzian_v1.py`](lorentzian_v1.py), [`lorentzian_v2.py`](lorentzian_v2.py), [`train_lorentzian_v1.py`](train_lorentzian_v1.py), [`train_lorentzian_v2.py`](train_lorentzian_v2.py), [`train_lorentzian_v3.py`](train_lorentzian_v3.py) |
+| Verification and regression tests | `verify_*.py`, `test_*.py` |
+| Cloud packaging | [`CLOUD_TRAINING_V3.md`](CLOUD_TRAINING_V3.md), [`package_v3_cloud_bundle.py`](package_v3_cloud_bundle.py), [`requirements-v3-cloud.txt`](requirements-v3-cloud.txt) |
+
+## Credentials and Safety
+
+Data collection uses Breeze credentials supplied at runtime. No live credentials belong in source control.
+
+Supported environment variables are:
+
+```text
+BREEZE_API_KEY
+BREEZE_API_SECRET
+BREEZE_SESSION_TOKEN
+```
+
+The tracked credential template contains placeholders only. Keep real credential files untracked, never paste session tokens into commits, and rotate any secret that may previously have been stored in plaintext.
+
+## Limitations
+
+- This is a short-horizon classification study, not a claim of guaranteed profitability.
+- Accuracy is only one view of usefulness; transaction costs, slippage, liquidity, execution timing, and position sizing require separate research.
+- V2b's primary test artifact is an exposed continuity benchmark, so the rolling validation evidence is important context.
+- V3 improves target semantics and data correctness, but its same-contract targets cannot be directly ranked against the rolling-ATM V1/V2 targets.
+- A fresh clone does not contain the ignored data and output archives needed to reproduce the archived numeric tables immediately.
+
+## Responsible Reuse
+
+This repository is intended for research, education, and reproducible experimentation. If you reuse the results, state whether you are using native labels or the common fixed-threshold overlay, and distinguish rolling-ATM synthetic targets from same-contract option returns.
