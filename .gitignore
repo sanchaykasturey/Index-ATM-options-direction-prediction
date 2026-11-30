@@ -62,6 +62,7 @@ cover/
 #Data
 data/processed/atm-options-lorentzian-v1/
 *.csv
+!docs/v3-test-metrics.csv
 *.json
 *.xml
 *.xlsx

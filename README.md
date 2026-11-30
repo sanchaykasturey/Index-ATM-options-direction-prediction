@@ -85,7 +85,9 @@ The V2b `test_primary` artifact is explicitly documented as an exposed continuit
 
 V3 is deliberately not ranked in the table above. Its same-contract targets answer a different question from the rolling-ATM V1/V2 targets. Reporting a V3-versus-V2 accuracy win or loss would mix different economic targets and would not be a valid apples-to-apples comparison.
 
-The V3 dataset audit covered 488 days and found zero verification issues, including complete same-contract current/prior/next coverage, complete required intraday histories, no duplicate timestamps, and no source-price mismatches. The V3 run and cloud instructions are retained for a separate same-contract evaluation protocol.
+The V3 dataset audit covered 488 days and found zero verification issues, including complete same-contract current/prior/next coverage, complete required intraday histories, no duplicate timestamps, and no source-price mismatches.
+
+The later full V3 evaluation scored 22,200 forecasts per side across 74 test sessions. Logistic regression achieved 42.55% accuracy for calls and 41.08% for puts, ahead of persistence and the selected kNN on both sides. The [archived V3 test metrics](docs/v3-test-metrics.csv) and [evaluation notes](docs/v3-test-results.md) document the sample, baselines, class recall, and provenance.
 
 ## Dataset Semantics
 
