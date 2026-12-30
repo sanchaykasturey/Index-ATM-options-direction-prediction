@@ -8,6 +8,10 @@
 
 This project studies whether short-horizon option direction contains a repeatable signal after controlling for time ordering, changing ATM strikes, feature redundancy, label definitions, and evaluation protocol. It evolved from a compact Lorentzian kNN baseline into a broader feature-research pipeline, a model-recovery benchmark, and finally a contract-aware dataset correction.
 
+## Start here: latest evaluation
+
+The [V3 same-contract test results](docs/v3-test-results.md) are the latest evaluation of next-minute option direction for the specific contract selected at forecast time. The co-authored capstone paper below evaluates the earlier rolling-ATM target; its results are not directly comparable with V3. Both are historical research results, not evidence of executable trading returns.
+
 ## At A Glance
 
 | Item | Details |
@@ -22,7 +26,7 @@ This project studies whether short-horizon option direction contains a repeatabl
 | Latest data semantics | V3 same-contract option returns and labels |
 | Execution scope | Research and paper evaluation only; no live order execution |
 
-## Capstone Paper
+## Capstone Paper — Earlier Rolling-ATM Study
 
 **Cross-Instrument Relational Features for Next-Minute ATM Nifty Option Direction: An Empirical Re-Evaluation of Lorentzian kNN with Mandelbrotian Priors**
 
